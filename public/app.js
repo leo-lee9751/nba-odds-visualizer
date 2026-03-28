@@ -273,7 +273,7 @@ async function fetchAuthStatus() {
   }
   if (authState.polymarket || authState.kalshi) {
     try {
-      const res = await fetchWithTimeout(`${API_BASE}/api/balances`);
+      const res = await fetchWithTimeout(`${API_BASE}/api/balances?t=${Date.now()}`);
       const data = await res.json();
       balances = { polymarket: data.polymarket ?? null, kalshi: data.kalshi ?? null };
     } catch {
@@ -290,7 +290,7 @@ async function fetchAuthStatus() {
 async function refreshBalances() {
   if (!authState.polymarket && !authState.kalshi) return;
   try {
-    const res = await fetchWithTimeout(`${API_BASE}/api/balances`);
+    const res = await fetchWithTimeout(`${API_BASE}/api/balances?t=${Date.now()}`);
     const data = await res.json();
     balances = { polymarket: data.polymarket ?? null, kalshi: data.kalshi ?? null };
   } catch {
@@ -321,6 +321,7 @@ async function fetchMyOrders() {
 let arbOpportunities = [];
 let arbConfig = {};
 const ARB_POLL_INTERVAL_MS = 500; // poll every 0.5s; faster = more chance to catch arbs before they disappear
+const BALANCE_POLL_INTERVAL_MS = 30000; // refresh balance every 30s while signed in
 const SIM_INITIAL_POLY = 1000;
 const SIM_INITIAL_KAL = 1000;
 const SIM_COOLDOWN_MS = 3000; // same game+strategy can be taken again after 3s (arbs often flash repeatedly)
@@ -336,6 +337,7 @@ const ARB_PAST_MAX = 50; // max past opportunities to keep
 const arbStaleMap = new Map(); // key = gameKey+strategy, value = { ...opp, staleUntil }
 let arbPastOpportunities = []; // { ...opp, lastSeenAt } newest first, capped at ARB_PAST_MAX
 let arbPollTimerId = null;
+let balancePollTimerId = null;
 let arbFetchInFlight = false;
 let arbPendingManualCheck = false;
 let arbShowCheckingIndicator = false;
@@ -408,6 +410,17 @@ function startArbAutoRefresh() {
   if (indicatorEl) indicatorEl.hidden = true;
   fetchArbOpportunities(true);
   arbPollTimerId = setInterval(() => fetchArbOpportunities(true), ARB_POLL_INTERVAL_MS);
+}
+
+function startBalancePolling() {
+  if (balancePollTimerId != null) return;
+  balancePollTimerId = setInterval(refreshBalances, BALANCE_POLL_INTERVAL_MS);
+}
+
+function stopBalancePolling() {
+  if (balancePollTimerId == null) return;
+  clearInterval(balancePollTimerId);
+  balancePollTimerId = null;
 }
 
 function processSimulationArbs(opportunities) {
@@ -719,7 +732,9 @@ function formatBalance(platform) {
     return msg.length < String(b.error).length ? ` (error: ${msg}…)` : ` (error: ${msg})`;
   }
   if (platform === 'polymarket' && b.balanceUsdc != null) {
-    const s = ` $${Number(b.balanceUsdc).toFixed(2)}`;
+    const clob = `$${Number(b.balanceUsdc).toFixed(2)} (CLOB)`;
+    const wallet = b.walletBalanceUsdc != null ? ` + $${Number(b.walletBalanceUsdc).toFixed(2)} (wallet)` : '';
+    const s = ` ${clob}${wallet}`;
     if (b.hint) return s + ' — ' + b.hint;
     if (b.allowanceUsdc != null && b.allowanceUsdc < b.balanceUsdc) return s + ` (allowance $${Number(b.allowanceUsdc).toFixed(2)})`;
     return s;
@@ -738,6 +753,8 @@ function updateAuthUI() {
   if (authState.polymarket) parts.push('Polymarket' + formatBalance('polymarket'));
   if (authState.kalshi) parts.push('Kalshi' + formatBalance('kalshi'));
   statusEl.textContent = parts.length ? `Signed in: ${parts.join(' | ')}` : '';
+  if (authState.polymarket || authState.kalshi) startBalancePolling();
+  else stopBalancePolling();
   logoutBtn.style.display = parts.length ? 'inline-block' : 'none';
   polyBtn.style.display = authState.polymarket ? 'none' : 'inline-block';
   kalshiBtn.style.display = authState.kalshi ? 'none' : 'inline-block';

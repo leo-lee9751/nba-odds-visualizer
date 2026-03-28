@@ -14,7 +14,7 @@ const PORT = 3000;
 
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), { etag: false, lastModified: false, setHeaders: (res) => res.set('Cache-Control', 'no-store') }));
 app.use(
   session({
     secret: process.env.SESSION_SECRET || 'nba-odds-dev-secret-change-in-production',
@@ -26,7 +26,16 @@ app.use(
 
 const fetchOptions = {
   headers: {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'Origin': 'https://www.nba.com',
+    'Referer': 'https://www.nba.com/',
+    'Connection': 'keep-alive',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-site',
   },
 };
 
@@ -897,6 +906,7 @@ app.get('/api/auth/status', (req, res) => {
 
 // Balances (when signed in)
 app.get('/api/balances', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   const result = { polymarket: null, kalshi: null };
   if (req.session?.polyCreds) {
     try {
@@ -932,11 +942,40 @@ app.get('/api/balances', async (req, res) => {
           break;
         }
       }
+      // Also fetch the on-chain wallet USDC balance on Polygon via raw JSON-RPC
+      let walletBalanceUsdc = null;
+      const POLYGON_USDC_ADDR = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174';
+      const POLYGON_RPCS = [
+        'https://polygon-rpc.com',
+        'https://rpc.ankr.com/polygon',
+        'https://polygon.llamarpc.com',
+      ];
+      // balanceOf(address) selector = 0x70a08231, padded address
+      const callData = '0x70a08231' + wallet.address.toLowerCase().replace('0x', '').padStart(64, '0');
+      for (const rpc of POLYGON_RPCS) {
+        try {
+          const rpcRes = await fetch(rpc, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to: POLYGON_USDC_ADDR, data: callData }, 'latest'] }),
+            signal: AbortSignal.timeout(5000),
+          });
+          const rpcData = await rpcRes.json();
+          if (rpcData.result && rpcData.result !== '0x') {
+            walletBalanceUsdc = parseInt(rpcData.result, 16) / 1e6;
+            break;
+          }
+        } catch (walletErr) {
+          console.error(`Polygon wallet balance error (${rpc}):`, walletErr.message);
+        }
+      }
+
       const needAllowance = balanceUsdc > 0 && allowanceUsdc < balanceUsdc;
       result.polymarket = {
         balanceUsdc,
         allowanceUsdc,
         walletAddress: wallet.address,
+        ...(walletBalanceUsdc != null && { walletBalanceUsdc }),
         ...(balanceUsdc === 0 && { hint: `Balance is $0. Send USDC (Polygon) to ${wallet.address}, or create an API key from the wallet that has the funds.` }),
         ...(needAllowance && { hint: 'Enable USDC for trading: click Enable USDC and confirm both popups, or use the manual Polygonscan links.' }),
       };
