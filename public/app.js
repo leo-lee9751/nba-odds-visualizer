@@ -322,16 +322,6 @@ let arbOpportunities = [];
 let arbConfig = {};
 const ARB_POLL_INTERVAL_MS = 500; // poll every 0.5s; faster = more chance to catch arbs before they disappear
 const BALANCE_POLL_INTERVAL_MS = 30000; // refresh balance every 30s while signed in
-const SIM_INITIAL_POLY = 1000;
-const SIM_INITIAL_KAL = 1000;
-const SIM_COOLDOWN_MS = 3000; // same game+strategy can be taken again after 3s (arbs often flash repeatedly)
-let simRunning = false;
-let simPoly = SIM_INITIAL_POLY;
-let simKal = SIM_INITIAL_KAL;
-let simHistory = []; // { t, poly, kal, total }
-let simTaken = new Map(); // key (gameKey-strategy) -> lastTakenTime
-let simChart = null;
-let simHistoryIntervalId = null;
 const ARB_STALE_KEEP_MS = 8000; // keep disappeared opportunities visible for 8s so user can click "Place arb"
 const ARB_PAST_MAX = 50; // max past opportunities to keep
 const arbStaleMap = new Map(); // key = gameKey+strategy, value = { ...opp, staleUntil }
@@ -376,7 +366,6 @@ async function fetchArbOpportunities(silent = false) {
       if (arbStaleMap.get(key).staleUntil < Date.now()) arbStaleMap.delete(key);
     }
     arbConfig = data.config || {};
-    if (simRunning) processSimulationArbs(newList);
     renderArbOpportunities();
     content.hidden = false;
   } catch (err) {
@@ -423,100 +412,6 @@ function stopBalancePolling() {
   balancePollTimerId = null;
 }
 
-function processSimulationArbs(opportunities) {
-  const now = Date.now();
-  for (const opp of opportunities) {
-    const key = `${opp.gameKey}-${opp.strategy}`;
-    const last = simTaken.get(key);
-    if (last != null && now - last < SIM_COOLDOWN_MS) continue;
-    const x = Number(opp.stakePolyUsd) || 0;
-    const y = Number(opp.stakeKalshiUsd) || 0;
-    const fee = Number(opp.feeUsd) || 0;
-    const payout = x / (Number(opp.polyPrice) || 0.5);
-    if (simPoly < x || simKal < y) continue;
-    simPoly -= x;
-    simKal -= y;
-    simPoly += payout - fee;
-    simTaken.set(key, now);
-    simHistory.push({ t: now, poly: simPoly, kal: simKal, total: simPoly + simKal });
-    updateSimChart();
-  }
-  renderSimBalances();
-}
-
-function renderSimBalances() {
-  const el = document.getElementById('simBalances');
-  if (!el) return;
-  el.textContent = `Poly $${simPoly.toFixed(2)}  ·  Kalshi $${simKal.toFixed(2)}  ·  Total $${(simPoly + simKal).toFixed(2)}`;
-}
-
-function updateSimChart() {
-  if (!simChart || !simHistory.length) return;
-  const labels = simHistory.map((p) => {
-    const d = new Date(p.t);
-    return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  });
-  simChart.data.labels = labels;
-  simChart.data.datasets[0].data = simHistory.map((p) => p.poly);
-  simChart.data.datasets[1].data = simHistory.map((p) => p.kal);
-  simChart.data.datasets[2].data = simHistory.map((p) => p.poly + p.kal);
-  simChart.update('none');
-}
-
-function initSimChart() {
-  const canvas = document.getElementById('simChart');
-  if (!canvas || typeof Chart === 'undefined') return;
-  if (simChart) simChart.destroy();
-  simChart = new Chart(canvas.getContext('2d'), {
-    type: 'line',
-    data: {
-      labels: [],
-      datasets: [
-        { label: 'Polymarket', data: [], borderColor: '#6366f1', backgroundColor: 'rgba(99, 102, 241, 0.1)', fill: true, tension: 0.1 },
-        { label: 'Kalshi', data: [], borderColor: '#f59e0b', backgroundColor: 'rgba(245, 158, 11, 0.1)', fill: true, tension: 0.1 },
-        { label: 'Total', data: [], borderColor: '#22c55e', backgroundColor: 'rgba(34, 197, 94, 0.1)', fill: true, tension: 0.1 },
-      ],
-    },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      scales: {
-        x: { ticks: { maxTicksLimit: 12, color: '#8b92a8' }, grid: { color: '#2a3140' } },
-        y: { beginAtZero: false, ticks: { color: '#8b92a8' }, grid: { color: '#2a3140' } },
-      },
-      plugins: { legend: { labels: { color: '#e6e9f0' } } },
-    },
-  });
-}
-
-function startSimulation() {
-  simRunning = true;
-  simPoly = SIM_INITIAL_POLY;
-  simKal = SIM_INITIAL_KAL;
-  simHistory = [{ t: Date.now(), poly: simPoly, kal: simKal, total: simPoly + simKal }];
-  simTaken = new Map();
-  initSimChart();
-  updateSimChart();
-  renderSimBalances();
-  document.getElementById('simStartBtn').disabled = true;
-  document.getElementById('simStopBtn').disabled = false;
-  simHistoryIntervalId = setInterval(() => {
-    if (!simRunning) return;
-    simHistory.push({ t: Date.now(), poly: simPoly, kal: simKal, total: simPoly + simKal });
-    if (simHistory.length > 500) simHistory = simHistory.slice(-400);
-    updateSimChart();
-  }, 2000);
-}
-
-function stopSimulation() {
-  simRunning = false;
-  if (simHistoryIntervalId) {
-    clearInterval(simHistoryIntervalId);
-    simHistoryIntervalId = null;
-  }
-  document.getElementById('simStartBtn').disabled = false;
-  document.getElementById('simStopBtn').disabled = true;
-}
 
 function formatLastSeen(ms) {
   const sec = Math.floor(ms / 1000);
@@ -1138,10 +1033,4 @@ document.getElementById('betForm').addEventListener('submit', async (e) => {
   }
   startArbAutoRefresh();
 
-  const simStartBtn = document.getElementById('simStartBtn');
-  const simStopBtn = document.getElementById('simStopBtn');
-  if (simStartBtn) simStartBtn.addEventListener('click', startSimulation);
-  if (simStopBtn) simStopBtn.addEventListener('click', stopSimulation);
-  const simBalancesEl = document.getElementById('simBalances');
-  if (simBalancesEl && !simRunning) simBalancesEl.textContent = `Poly $${SIM_INITIAL_POLY}  ·  Kalshi $${SIM_INITIAL_KAL}  ·  Total $${SIM_INITIAL_POLY + SIM_INITIAL_KAL} (initial)`;
 })();
