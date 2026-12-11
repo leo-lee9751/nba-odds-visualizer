@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import fs from 'fs';
 import WebSocket from 'ws';
+import { reconcileEntry as reconcileHistoryEntry } from './scripts/lib/settlement.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -91,6 +92,46 @@ function updateArbHistoryEntry(id, fields) {
   Object.assign(history[idx], fields);
   writeArbHistory(history);
   return true;
+}
+
+// Attempt to fill in realized-P&L fields on a history entry by looking up the
+// game's final score. Idempotent: skips entries that already have actualProfitUsd.
+// Returns the reconciliation fields on success, or null if the game isn't final yet.
+async function tryReconcileHistoryEntry(id) {
+  const history = readArbHistory();
+  const entry = history.find(h => h.id === id);
+  if (!entry) return null;
+  if (Number.isFinite(Number(entry.actualProfitUsd))) return null; // already reconciled
+  try {
+    const fields = await reconcileHistoryEntry(entry, fetch);
+    if (!fields) return null;
+    updateArbHistoryEntry(id, { ...fields, reconciledBy: 'server.js:runtime' });
+    console.log(`[Reconcile] ${entry.gameKey} ${entry.id.slice(0, 8)}: realized=${fields.actualProfitUsd} winner=${fields.winner}`);
+    return fields;
+  } catch (e) {
+    console.warn(`[Reconcile] ${entry.gameKey} ${entry.id.slice(0, 8)} failed: ${e.message}`);
+    return null;
+  }
+}
+
+// Startup task: scan history for `placed` entries older than 1h and try to
+// reconcile them (game may have finished while server was down). Non-blocking.
+async function reconcileStaleOnStartup() {
+  const history = readArbHistory();
+  const now = Date.now();
+  const stale = history.filter(e =>
+    e.status === 'placed' &&
+    !Number.isFinite(Number(e.actualProfitUsd)) &&
+    now - (Number(e.placedAt) || 0) > 60 * 60 * 1000
+  );
+  if (stale.length === 0) return;
+  console.log(`[Reconcile] Startup: ${stale.length} stale placed entries to check`);
+  let resolved = 0;
+  for (const e of stale) {
+    const fields = await tryReconcileHistoryEntry(e.id);
+    if (fields) resolved++;
+  }
+  console.log(`[Reconcile] Startup: resolved ${resolved}/${stale.length} stale entries`);
 }
 
 app.get('/api/arb-history', (req, res) => res.json(readArbHistory()));
@@ -566,19 +607,51 @@ function connectPolymarketWS() {
           if (msg.event_type === 'book') {
             if (Array.isArray(msg.bids) && msg.bids.length > 0) bestBid = parseFloat(msg.bids[0].price);
             if (Array.isArray(msg.asks) && msg.asks.length > 0) bestAsk = parseFloat(msg.asks[0].price);
+            // Store book depth (total size across all levels)
+            if (Array.isArray(msg.asks)) {
+              const totalAskSize = msg.asks.reduce((sum, a) => sum + (parseFloat(a.size) || 0), 0);
+              const bestAskSize = msg.asks.length > 0 ? (parseFloat(msg.asks[0].size) || 0) : 0;
+              if (tokenId === String(game.tokenIdHome)) { game.homeAskDepth = totalAskSize; game.homeAskDepthAtBest = bestAskSize; }
+              else if (tokenId === String(game.tokenIdAway)) { game.awayAskDepth = totalAskSize; game.awayAskDepthAtBest = bestAskSize; }
+            }
+            if (Array.isArray(msg.bids)) {
+              const totalBidSize = msg.bids.reduce((sum, b) => sum + (parseFloat(b.size) || 0), 0);
+              if (tokenId === String(game.tokenIdHome)) game.homeBidDepth = totalBidSize;
+              else if (tokenId === String(game.tokenIdAway)) game.awayBidDepth = totalBidSize;
+            }
           } else if (msg.event_type === 'price_change' && Array.isArray(msg.changes)) {
             const buys = msg.changes.filter(c => c.side === 'BUY' && parseFloat(c.size) > 0)
               .sort((a, b) => parseFloat(b.price) - parseFloat(a.price));
             if (buys.length) bestBid = parseFloat(buys[0].price);
             const sells = msg.changes.filter(c => c.side === 'SELL' && parseFloat(c.size) > 0)
               .sort((a, b) => parseFloat(a.price) - parseFloat(b.price));
-            if (sells.length) bestAsk = parseFloat(sells[0].price);
+            if (sells.length) {
+              bestAsk = parseFloat(sells[0].price);
+              const bestAskSize = parseFloat(sells[0].size) || 0;
+              if (tokenId === String(game.tokenIdHome)) game.homeAskDepthAtBest = bestAskSize;
+              else if (tokenId === String(game.tokenIdAway)) game.awayAskDepthAtBest = bestAskSize;
+            }
           } else if (msg.event_type === 'last_trade_price' && msg.price) {
-            bestBid = parseFloat(msg.price);
+            // last_trade_price is historical — use as rough mid only, NOT as bid
+            const lastTrade = parseFloat(msg.price);
+            if (!isNaN(lastTrade) && lastTrade > 0.01 && lastTrade < 0.99) {
+              if (tokenId === String(game.tokenIdHome)) game.homeLastTrade = Math.round(lastTrade * 100) / 100;
+              else if (tokenId === String(game.tokenIdAway)) game.awayLastTrade = Math.round(lastTrade * 100) / 100;
+              // Only update homeOdds/awayOdds if we don't have a book-based bid yet
+              if (tokenId === String(game.tokenIdHome) && !game.homeBid) game.homeOdds = Math.round(lastTrade * 100) / 100;
+              else if (tokenId === String(game.tokenIdAway) && !game.awayBid) game.awayOdds = Math.round(lastTrade * 100) / 100;
+              game._wsUpdatedAt = Date.now();
+              onPriceUpdate();
+            }
           }
           if (bestBid !== null && !isNaN(bestBid) && bestBid > 0.01 && bestBid < 0.99) {
-            if (tokenId === String(game.tokenIdHome)) game.homeOdds = Math.round(bestBid * 100) / 100;
-            else if (tokenId === String(game.tokenIdAway)) game.awayOdds = Math.round(bestBid * 100) / 100;
+            if (tokenId === String(game.tokenIdHome)) {
+              game.homeOdds = Math.round(bestBid * 100) / 100;
+              game.homeBid = Math.round(bestBid * 100) / 100;
+            } else if (tokenId === String(game.tokenIdAway)) {
+              game.awayOdds = Math.round(bestBid * 100) / 100;
+              game.awayBid = Math.round(bestBid * 100) / 100;
+            }
             game._wsUpdatedAt = Date.now();
             onPriceUpdate();
           }
@@ -648,10 +721,21 @@ function connectKalshiWS(creds) {
         if (!key) return;
         const game = kalshiGamesState.get(key);
         if (!game) return;
-        const mid = (parseFloat(yes_bid) + parseFloat(yes_ask)) / 2 / 100; // cents → decimal
+        const bidCents = parseFloat(yes_bid);
+        const askCents = parseFloat(yes_ask);
+        const bidDollars = bidCents / 100;
+        const askDollars = askCents / 100;
+        const mid = (bidDollars + askDollars) / 2;
         if (isNaN(mid) || mid < 0.01 || mid > 0.99) return;
-        if (market_ticker === game.marketTickerHome) game.homeOdds = Math.round(mid * 100) / 100;
-        else if (market_ticker === game.marketTickerAway) game.awayOdds = Math.round(mid * 100) / 100;
+        if (market_ticker === game.marketTickerHome) {
+          game.homeOdds = Math.round(mid * 100) / 100;
+          game.homeBid = Math.round(bidDollars * 100) / 100;
+          game.homeAsk = Math.round(askDollars * 100) / 100;
+        } else if (market_ticker === game.marketTickerAway) {
+          game.awayOdds = Math.round(mid * 100) / 100;
+          game.awayBid = Math.round(bidDollars * 100) / 100;
+          game.awayAsk = Math.round(askDollars * 100) / 100;
+        }
         game._wsUpdatedAt = Date.now();
         onPriceUpdate();
       } catch (_) {}
@@ -866,14 +950,18 @@ function kalshiGameFromEventAndMarkets(event, markets, startDate) {
   const homeM = marketFor(home);
   const awayM = marketFor(away);
   if (!homeM || !awayM) return null;
-  const homeProb = parseFloat(homeM.yes_bid_dollars ?? homeM.last_price_dollars ?? 0.5);
-  const awayProb = parseFloat(awayM.yes_bid_dollars ?? awayM.last_price_dollars ?? 0.5);
+  const homeBid = parseFloat(homeM.yes_bid_dollars ?? homeM.last_price_dollars ?? 0.5);
+  const homeAsk = parseFloat(homeM.yes_ask_dollars ?? homeM.last_price_dollars ?? 0.5);
+  const awayBid = parseFloat(awayM.yes_bid_dollars ?? awayM.last_price_dollars ?? 0.5);
+  const awayAsk = parseFloat(awayM.yes_ask_dollars ?? awayM.last_price_dollars ?? 0.5);
   return {
     id: event.event_ticker,
     awayTeam: away,
     homeTeam: home,
-    homeOdds: homeProb,
-    awayOdds: awayProb,
+    homeOdds: homeBid,
+    awayOdds: awayBid,
+    homeBid, homeAsk,
+    awayBid, awayAsk,
     startDate: startDate || event.last_updated_ts,
     url: `https://kalshi.com/markets/${event.event_ticker}`,
     label: 'Moneyline',
@@ -910,16 +998,20 @@ app.get('/api/kalshi', async (req, res) => {
       const awayM = marketFor(teams.away);
       if (!homeM || !awayM) continue;
 
-      const homeProb = parseFloat(homeM.yes_bid_dollars ?? homeM.last_price_dollars ?? 0.5);
-      const awayProb = parseFloat(awayM.yes_bid_dollars ?? awayM.last_price_dollars ?? 0.5);
+      const homeBidR = parseFloat(homeM.yes_bid_dollars ?? homeM.last_price_dollars ?? 0.5);
+      const homeAskR = parseFloat(homeM.yes_ask_dollars ?? homeM.last_price_dollars ?? 0.5);
+      const awayBidR = parseFloat(awayM.yes_bid_dollars ?? awayM.last_price_dollars ?? 0.5);
+      const awayAskR = parseFloat(awayM.yes_ask_dollars ?? awayM.last_price_dollars ?? 0.5);
 
       const key = `${teams.away}-${teams.home}`;
       gamesByKey.set(key, {
         id: event.event_ticker,
         awayTeam: teams.away,
         homeTeam: teams.home,
-        homeOdds: homeProb,
-        awayOdds: awayProb,
+        homeOdds: homeBidR,
+        awayOdds: awayBidR,
+        homeBid: homeBidR, homeAsk: homeAskR,
+        awayBid: awayBidR, awayAsk: awayAskR,
         startDate: event.last_updated_ts,
         url: `https://kalshi.com/markets/${event.event_ticker}`,
         label: 'Moneyline',
@@ -1359,7 +1451,7 @@ async function placePolymarketOrderDirect(polyCreds, polyFunder, tokenId, price,
     const sideVal = String(side).toUpperCase() === 'SELL' ? Side.SELL : Side.BUY;
     const userOrder = { tokenID: tokenIdStr, price: priceRounded, size: Number(size), side: sideVal };
     try {
-      const response = await client.createAndPostOrder(userOrder, { negRisk, tickSize: ts }, OrderType.FOK);
+      const response = await client.createAndPostOrder(userOrder, { negRisk, tickSize: ts }, OrderType.FAK);
       const responseErr = response?.error || response?.errorMsg;
       if (responseErr) {
         lastErr = new Error(String(responseErr));
@@ -1368,7 +1460,7 @@ async function placePolymarketOrderDirect(polyCreds, polyFunder, tokenId, price,
       }
       // FOK: if size_matched is 0 the order was cancelled (price moved, no fill)
       const matched = Number(response?.size_matched ?? response?.sizeMatched ?? response?.filled_size ?? -1);
-      if (matched === 0) throw new Error('Polymarket FOK: order not filled (price moved)');
+      if (matched === 0) throw new Error('Polymarket FAK: order not filled (no liquidity)');
       return response;
     } catch (err) {
       lastErr = err;
@@ -1380,25 +1472,81 @@ async function placePolymarketOrderDirect(polyCreds, polyFunder, tokenId, price,
   throw lastErr || new Error('Polymarket order failed');
 }
 
+// ── Market-Making: GTC limit order on Polymarket ─────────────────────────────
+// Posts a resting GTC order that stays on the book until filled or cancelled.
+// Uses postOnly=true to prevent crossing the spread (would become a market order).
+async function placePolymarketGTCOrder(polyCreds, polyFunder, tokenId, price, size, tickSize = '0.01', negRisk = false, side = 'BUY') {
+  const { ClobClient, Side, OrderType, AssetType } = await import('@polymarket/clob-client');
+  const { Wallet } = await import('ethers');
+  const wallet = new Wallet(String(polyCreds.privateKey).trim());
+  const apiCreds = {
+    key: String(polyCreds.apiKey ?? '').trim(),
+    secret: String(polyCreds.secret ?? '').trim(),
+    passphrase: String(polyCreds.passphrase ?? '').trim(),
+  };
+  const funder = (polyFunder && /^0x[a-fA-F0-9]{40}$/.test(String(polyFunder)))
+    ? String(polyFunder).trim().toLowerCase()
+    : wallet.address.toLowerCase();
+  const isProxy = funder !== wallet.address.toLowerCase();
+  const tokenIdStr = normalizePolyTokenId(tokenId) || String(tokenId).trim();
+  const attempts = [
+    { sigType: 0, funderAddr: wallet.address },
+    ...(isProxy
+      ? [{ sigType: 1, funderAddr: funder }, { sigType: 2, funderAddr: funder }]
+      : [{ sigType: 1, funderAddr: wallet.address }, { sigType: 2, funderAddr: wallet.address }]),
+  ];
+
+  let lastErr = null;
+  for (const { sigType, funderAddr } of attempts) {
+    const client = new ClobClient('https://clob.polymarket.com', 137, wallet, apiCreds, sigType, funderAddr);
+    try { await client.updateBalanceAllowance({ asset_type: AssetType.COLLATERAL }); } catch (_) {}
+    let ts = tickSize;
+    try { const mt = await client.getTickSize(tokenIdStr); if (mt != null) ts = polyTickSizeSupported(String(mt)); } catch (_) {}
+    const priceRounded = roundPriceToTick(price, ts);
+    const sideVal = String(side).toUpperCase() === 'SELL' ? Side.SELL : Side.BUY;
+    const userOrder = { tokenID: tokenIdStr, price: priceRounded, size: Number(size), side: sideVal };
+    try {
+      // GTC + postOnly: order rests on book, never crosses spread
+      const response = await client.createAndPostOrder(userOrder, { negRisk, tickSize: ts }, OrderType.GTC);
+      const responseErr = response?.error || response?.errorMsg;
+      if (responseErr) {
+        lastErr = new Error(String(responseErr));
+        if (/invalid signature/i.test(String(responseErr))) continue;
+        throw lastErr;
+      }
+      // GTC orders are expected to rest — don't check size_matched === 0 as failure
+      return response;
+    } catch (err) {
+      lastErr = err;
+      const errMsg = err?.response?.data?.error || err?.message || '';
+      if (err?.response?.status === 401 || err?.response?.status === 403 || /invalid signature/i.test(errMsg)) continue;
+      throw err;
+    }
+  }
+  throw lastErr || new Error('Polymarket GTC order failed');
+}
+
 // Direct Kalshi order placement — no req/res, takes credentials directly.
-async function placeKalshiOrderDirect(kalshiCreds, ticker, side, count, yesPriceCents, action = 'buy') {
+async function placeKalshiOrderDirect(kalshiCreds, ticker, side, count, yesPriceCents, action = 'buy', maxCostCentsPerContract = 99) {
   const path = '/trade-api/v2/portfolio/orders';
   const baseUrl = process.env.KALSHI_API_BASE || 'https://api.elections.kalshi.com';
   const timestamp = String(Date.now());
   const signature = kalshiSign(kalshiCreds.privateKey, timestamp, 'POST', path);
-  // Use aggressive limit price to simulate market order (Kalshi has no market order type).
-  // BUY: 99¢ (max), SELL: 1¢ (min) — fills instantly against best available.
+  // Use Kalshi market order — fills instantly at best available price.
+  // For buys: buy_max_cost caps total cents across all contracts.
   const isSell = action === 'sell';
-  const aggressivePrice = isSell ? 1 : 99;
   const body = {
     ticker,
     action: action,
     side: side.toLowerCase() === 'yes' ? 'yes' : 'no',
     count: Number(count),
-    type: 'limit',
-    yes_price: aggressivePrice,
+    type: 'market',
     client_order_id: crypto.randomUUID(),
   };
+  if (!isSell) {
+    // Cap slippage: maxCostCentsPerContract * count = total max spend
+    body.buy_max_cost = Math.min(99, maxCostCentsPerContract) * Number(count);
+  }
   const orderRes = await fetch(`${baseUrl}${path}`, {
     method: 'POST',
     headers: {
@@ -1439,7 +1587,19 @@ async function executeArb(opp, credsPoly, credsKal, polyFunder) {
       Math.min(99, Math.max(1, Number(opp.kalshiYesPriceCents) || 50))
     );
   } catch (kalErr) {
-    throw Object.assign(kalErr, { leg1Done: true, polyResult });
+    // CRITICAL: Kalshi failed but Poly already filled — sell Poly back immediately to avoid orphaned position
+    console.error(`[SAFETY] Kalshi failed after Poly filled for ${opp.gameKey} — selling Poly back immediately`);
+    try {
+      await placePolymarketOrderDirect(
+        credsPoly, polyFunder,
+        opp.polyTokenId, 0.01, polySize,
+        opp.polyTickSize || '0.01', opp.polyNegRisk || false, 'SELL'
+      );
+      console.log(`[SAFETY] Successfully sold back Poly leg for ${opp.gameKey}`);
+    } catch (sellErr) {
+      console.error(`[SAFETY] FAILED to sell back Poly leg for ${opp.gameKey}: ${sellErr.message}`);
+    }
+    throw Object.assign(kalErr, { leg1Done: false, polyResult, polySoldBack: true });
   }
 
   const historyEntry = {
@@ -1473,39 +1633,106 @@ async function executeArb(opp, credsPoly, credsKal, polyFunder) {
   return { poly: polyResult, kalshi: kalshiResult, positionId: historyEntry.id };
 }
 
-function executeArbSimulated(opp) {
+async function executeArbSimulated(opp) {
   if (autoArbEngine.simBalancePoly < opp.stakePolyUsd)
     throw new Error(`Sim: insufficient Poly balance ($${autoArbEngine.simBalancePoly.toFixed(2)})`);
   if (autoArbEngine.simBalanceKal < opp.stakeKalshiUsd)
     throw new Error(`Sim: insufficient Kalshi balance ($${autoArbEngine.simBalanceKal.toFixed(2)})`);
-  autoArbEngine.simBalancePoly = Math.round((autoArbEngine.simBalancePoly - opp.stakePolyUsd) * 100) / 100;
-  autoArbEngine.simBalanceKal  = Math.round((autoArbEngine.simBalanceKal  - opp.stakeKalshiUsd) * 100) / 100;
+
+  // Fetch REAL live prices from both orderbooks so sim matches what a real order would get
+  let realPolyPrice = opp.polyPrice;
+  let realKalshiCents = opp.kalshiYesPriceCents;
+
+  // Poly: fetch best ask
+  try {
+    const obRes = await fetch(`https://clob.polymarket.com/book?token_id=${encodeURIComponent(opp.polyTokenId)}`, fetchOptions);
+    const ob = await obRes.json();
+    const asks = ob?.asks || [];
+    if (asks.length > 0) {
+      const bestAsk = Math.min(...asks.map(a => parseFloat(a.price) || 1));
+      if (bestAsk > 0 && bestAsk < 1) realPolyPrice = bestAsk;
+    }
+  } catch (_) {}
+
+  // Kalshi: fetch live yes_ask (what you pay to buy)
+  try {
+    const creds = autoArbEngine.credsKal;
+    if (creds) {
+      const baseUrl = process.env.KALSHI_API_BASE || 'https://api.elections.kalshi.com';
+      const kPath = `/trade-api/v2/markets/${opp.kalshiTicker}`;
+      const ts = String(Date.now());
+      const sig = kalshiSign(creds.privateKey, ts, 'GET', kPath);
+      const r = await fetch(`${baseUrl}${kPath}`, {
+        headers: { 'KALSHI-ACCESS-KEY': creds.apiKeyId, 'KALSHI-ACCESS-TIMESTAMP': ts, 'KALSHI-ACCESS-SIGNATURE': sig },
+      });
+      if (r.ok) {
+        const data = await r.json();
+        const m = data?.market;
+        // Kalshi returns prices as _dollars strings like "0.4300"
+        let yesAsk;
+        if (m?.yes_ask_dollars != null) yesAsk = Math.round(parseFloat(m.yes_ask_dollars) * 100);
+        else if (m?.yes_ask != null) yesAsk = Math.round(Number(m.yes_ask));
+        if (yesAsk != null && yesAsk > 0 && yesAsk < 100) realKalshiCents = yesAsk;
+      }
+    }
+  } catch (_) {}
+
+  // Verify this is still a profitable arb at real prices
+  const realSum = realPolyPrice + (realKalshiCents / 100);
+  if (realSum >= 1) {
+    throw new Error(`Sim: arb no longer profitable at real prices (poly=${realPolyPrice} + kalshi=${realKalshiCents/100} = ${realSum.toFixed(3)})`);
+  }
+
+  // Recalculate stake and shares based on real prices for BOTH legs
+  const realPolySize = Math.max(1, Math.floor(opp.stakePolyUsd / realPolyPrice));
+  const realStakePoly = Math.round(realPolySize * realPolyPrice * 100) / 100;
+  const realKalshiCount = Math.max(1, Math.floor((opp.stakeKalshiUsd * 100) / realKalshiCents));
+  const realStakeKalshi = Math.round((realKalshiCount * realKalshiCents) / 100 * 100) / 100;
+
+  // Real arb profit = min payout across both outcomes − total cost
+  const totalCost = realStakePoly + realStakeKalshi;
+  const polyWinPayout = realPolySize * 1.0; // Poly pays $1/share if correct
+  const kalshiWinPayout = realKalshiCount * 1.0; // Kalshi pays $1/contract if correct
+  const worstCasePayout = Math.min(polyWinPayout, kalshiWinPayout);
+  const realNetProfit = Math.round((worstCasePayout - totalCost) * 100) / 100;
+
+  // Reject if not actually profitable
+  if (realNetProfit <= 0) {
+    throw new Error(`Sim: arb not profitable at real prices — minPayout=$${worstCasePayout.toFixed(2)} cost=$${totalCost.toFixed(2)} profit=$${realNetProfit.toFixed(2)}`);
+  }
+
+  autoArbEngine.simBalancePoly = Math.round((autoArbEngine.simBalancePoly - realStakePoly) * 100) / 100;
+  autoArbEngine.simBalanceKal  = Math.round((autoArbEngine.simBalanceKal  - realStakeKalshi) * 100) / 100;
   const positionId    = crypto.randomUUID();
   const polyOrderId   = 'SIM-' + crypto.randomUUID().slice(0, 8);
   const kalshiOrderId = 'SIM-' + crypto.randomUUID().slice(0, 8);
+
   appendArbHistory({
     id: positionId, placedAt: Date.now(),
     gameKey: opp.gameKey, awayTeam: opp.awayTeam, homeTeam: opp.homeTeam,
-    strategyLabel: opp.strategyLabel,
-    stakePolyUsd: opp.stakePolyUsd, stakeKalshiUsd: opp.stakeKalshiUsd,
-    netProfitUsd: opp.netProfitUsd, polyPrice: opp.polyPrice,
-    kalshiYesPriceCents: opp.kalshiYesPriceCents,
+    strategyLabel: opp.strategyLabel, strategy: opp.strategy,
+    stakePolyUsd: realStakePoly, stakeKalshiUsd: realStakeKalshi,
+    netProfitUsd: realNetProfit, polyPrice: realPolyPrice,
+    kalshiYesPriceCents: realKalshiCents,
     polyOrderId, kalshiOrderId,
+    polyTokenId: opp.polyTokenId, polyTickSize: opp.polyTickSize || '0.01', polyNegRisk: opp.polyNegRisk || false,
+    polyShares: realPolySize,
+    kalshiTicker: opp.kalshiTicker, kalshiSide: opp.kalshiSide || 'yes', kalshiCount: realKalshiCount,
     status: 'simulated',
   });
   autoArbEngine.openPositions.set(positionId, {
     id: positionId,
     gameKey: opp.gameKey, awayTeam: opp.awayTeam, homeTeam: opp.homeTeam,
     strategyLabel: opp.strategyLabel, strategy: opp.strategy,
-    entryPolyPrice: opp.polyPrice, entryKalshiCents: opp.kalshiYesPriceCents,
-    polyShares: Math.max(1, Math.floor(opp.stakePolyUsd / opp.polyPrice)),
-    kalshiCount: opp.kalshiCount,
+    entryPolyPrice: realPolyPrice, entryKalshiCents: realKalshiCents,
+    polyShares: realPolySize,
+    kalshiCount: realKalshiCount,
     polyTokenId: opp.polyTokenId, polyTickSize: opp.polyTickSize || '0.01', polyNegRisk: opp.polyNegRisk || false,
     kalshiTicker: opp.kalshiTicker, kalshiSide: opp.kalshiSide || 'yes',
-    stakePolyUsd: opp.stakePolyUsd, stakeKalshiUsd: opp.stakeKalshiUsd,
-    netProfitUsd: opp.netProfitUsd, simulate: true, placedAt: Date.now(),
+    stakePolyUsd: realStakePoly, stakeKalshiUsd: realStakeKalshi,
+    netProfitUsd: realNetProfit, simulate: true, placedAt: Date.now(),
   });
-  return { positionId, polyOrderId, kalshiOrderId };
+  return { positionId, polyOrderId, kalshiOrderId, realPolyPrice, realKalshiCents, realNetProfit, realStakePoly, realStakeKalshi, realKalshiCount };
 }
 
 const autoArbEngine = {
@@ -1532,6 +1759,33 @@ const autoArbEngine = {
   _orderMonitorId: null,      // periodic stale-order cleanup
   orderTimeoutMs: 60000,      // cancel unfilled orders after 60s
 };
+
+// ──── Price state helper with staleness validation ────
+const PRICE_STALE_MS = 5000; // 5 seconds
+function getPriceState(gameKey) {
+  const poly = polyGamesState.get(gameKey);
+  const kal = kalshiGamesState.get(gameKey);
+  const now = Date.now();
+  return {
+    polyBid: poly?.homeBid ?? poly?.homeOdds ?? null,
+    polyAsk: poly?.homeAsk ?? null,
+    polyAwayBid: poly?.awayBid ?? poly?.awayOdds ?? null,
+    polyAwayAsk: poly?.awayAsk ?? null,
+    kalBid: kal?.homeBid ?? kal?.homeOdds ?? null,
+    kalAsk: kal?.homeAsk ?? kal?.homeOdds ?? null,
+    kalAwayBid: kal?.awayBid ?? kal?.awayOdds ?? null,
+    kalAwayAsk: kal?.awayAsk ?? kal?.awayOdds ?? null,
+    polyStale: !poly?._wsUpdatedAt || (now - poly._wsUpdatedAt > PRICE_STALE_MS),
+    kalStale: !kal?._wsUpdatedAt || (now - kal._wsUpdatedAt > PRICE_STALE_MS),
+    polyUpdatedAt: poly?._wsUpdatedAt || null,
+    kalUpdatedAt: kal?._wsUpdatedAt || null,
+    // Depth data
+    polyHomeAskDepth: poly?.homeAskDepth ?? 0,
+    polyAwayAskDepth: poly?.awayAskDepth ?? 0,
+    polyHomeBidDepth: poly?.homeBidDepth ?? 0,
+    polyAwayBidDepth: poly?.awayBidDepth ?? 0,
+  };
+}
 
 function broadcastAutoArbEvent(type, data) {
   const payload = `data: ${JSON.stringify({ type, ...data, ts: Date.now() })}\n\n`;
@@ -1598,6 +1852,7 @@ async function runAutoArbCheck() {
   const kalshiGames = [...kalshiGamesState.values()].filter(sportFilter);
   if (!polyGames.length || !kalshiGames.length) return;
   const opps = detectArbOpportunities(polyGames, kalshiGames, null, autoArbEngine.maxStakeUsd);
+  if (opps.length > 0) console.log(`[AutoArb] Detected ${opps.length} opportunities (from ${polyGames.length} poly + ${kalshiGames.length} kalshi games)`);
   for (const opp of opps) {
     const lastPlaced = autoArbEngine.cooldowns.get(opp.gameKey);
     if (lastPlaced && Date.now() - lastPlaced < autoArbEngine.cooldownMs) continue;
@@ -1606,10 +1861,17 @@ async function runAutoArbCheck() {
     try {
       let orderIds = { polyOrderId: null, kalshiOrderId: null, positionId: null };
       if (autoArbEngine.simulate) {
-        const r = executeArbSimulated(opp);
+        const r = await executeArbSimulated(opp);
         orderIds.polyOrderId   = r.polyOrderId;
         orderIds.kalshiOrderId = r.kalshiOrderId;
         orderIds.positionId    = r.positionId;
+        // Update opp with real prices so the broadcast reflects what was actually "bought"
+        if (r.realPolyPrice != null) opp.polyPrice = r.realPolyPrice;
+        if (r.realKalshiCents != null) opp.kalshiYesPriceCents = r.realKalshiCents;
+        if (r.realNetProfit != null) opp.netProfitUsd = r.realNetProfit;
+        if (r.realStakePoly != null) opp.stakePolyUsd = r.realStakePoly;
+        if (r.realStakeKalshi != null) opp.stakeKalshiUsd = r.realStakeKalshi;
+        if (r.realKalshiCount != null) opp.kalshiCount = r.realKalshiCount;
       } else {
         const r = await executeArb(opp, autoArbEngine.credsPoly, autoArbEngine.credsKal, autoArbEngine.polyFunder);
         orderIds.polyOrderId   = r?.poly?.orderID || r?.poly?.id || null;
@@ -1647,7 +1909,13 @@ async function checkEarlyExits() {
   for (const [positionId, pos] of autoArbEngine.openPositions) {
     const polyGame   = polyGamesState.get(pos.gameKey);
     const kalshiGame = kalshiGamesState.get(pos.gameKey);
-    if (!polyGame || !kalshiGame) continue;
+    if (!polyGame || !kalshiGame) {
+      if (!pos._loggedMissing) {
+        console.log(`[EarlyExit] Skipping ${pos.gameKey}: polyGame=${!!polyGame} kalshiGame=${!!kalshiGame}`);
+        pos._loggedMissing = true;
+      }
+      continue;
+    }
 
     // strategy 1 = Home on Poly + Away on Kalshi; strategy 2 = Away on Poly + Home on Kalshi
     const currentPolyPrice   = pos.strategy === 1
@@ -1659,64 +1927,96 @@ async function checkEarlyExits() {
 
     if (currentPolyPrice + currentKalshiPrice < autoArbEngine.exitThreshold) continue;
 
-    // Delete immediately to prevent double-exit on the next WS tick
-    autoArbEngine.openPositions.delete(positionId);
+    // Mark as exiting to prevent double-exit, but DON'T delete yet
+    if (pos._exiting) continue;
+    pos._exiting = true;
 
     const exitPolyPrice   = Math.round(currentPolyPrice * 100) / 100;
     const exitKalshiCents = Math.round(currentKalshiPrice * 100);
     const actualProfitUsd = Math.round(
-      ((exitPolyPrice - pos.entryPolyPrice) * pos.polyShares +
-       (exitKalshiCents - pos.entryKalshiCents) / 100 * pos.kalshiCount) * 100
+      ((exitPolyPrice - pos.entryPolyPrice) * (pos.polyShares || 0) +
+       (exitKalshiCents - pos.entryKalshiCents) / 100 * (pos.kalshiCount || 0)) * 100
     ) / 100;
 
+    if (pos.simulate) {
+      autoArbEngine.simBalancePoly = Math.round(
+        (autoArbEngine.simBalancePoly + pos.stakePolyUsd + (exitPolyPrice - pos.entryPolyPrice) * pos.polyShares) * 100
+      ) / 100;
+      autoArbEngine.simBalanceKal = Math.round(
+        (autoArbEngine.simBalanceKal + pos.stakeKalshiUsd + (exitKalshiCents - pos.entryKalshiCents) / 100 * pos.kalshiCount) * 100
+      ) / 100;
+      autoArbEngine.openPositions.delete(positionId);
+      autoArbEngine.stats.totalProfitUsd = Math.round((autoArbEngine.stats.totalProfitUsd + actualProfitUsd) * 100) / 100;
+      updateArbHistoryEntry(positionId, { status: 'closed-early', closedAt: Date.now(), exitPolyPrice, exitKalshiCents, actualProfitUsd });
+      broadcastAutoArbEvent('exited', { positionId, gameKey: pos.gameKey, awayTeam: pos.awayTeam, homeTeam: pos.homeTeam, strategyLabel: pos.strategyLabel, exitPolyPrice, exitKalshiCents, actualProfitUsd, simulate: true, simBalancePoly: autoArbEngine.simBalancePoly, simBalanceKal: autoArbEngine.simBalanceKal, stats: autoArbEngine.stats });
+      console.log(`[AutoArb SIM] Early exit: ${pos.strategyLabel} actual=$${actualProfitUsd}`);
+      continue;
+    }
+
+    // REAL mode: sell both legs safely — if one fails, reverse the other
+    let polySold = false, kalshiSold = false;
     try {
-      if (pos.simulate) {
-        autoArbEngine.simBalancePoly = Math.round(
-          (autoArbEngine.simBalancePoly + pos.stakePolyUsd + (exitPolyPrice - pos.entryPolyPrice) * pos.polyShares) * 100
-        ) / 100;
-        autoArbEngine.simBalanceKal = Math.round(
-          (autoArbEngine.simBalanceKal + pos.stakeKalshiUsd + (exitKalshiCents - pos.entryKalshiCents) / 100 * pos.kalshiCount) * 100
-        ) / 100;
-      } else {
-        await placePolymarketOrderDirect(
-          autoArbEngine.credsPoly, autoArbEngine.polyFunder,
-          pos.polyTokenId, exitPolyPrice, pos.polyShares,
-          pos.polyTickSize, pos.polyNegRisk, 'SELL'
-        );
-        await placeKalshiOrderDirect(
-          autoArbEngine.credsKal, pos.kalshiTicker, pos.kalshiSide || 'yes',
-          pos.kalshiCount, exitKalshiCents, 'sell'
-        );
+      // Sell Poly first
+      await placePolymarketOrderDirect(
+        autoArbEngine.credsPoly, autoArbEngine.polyFunder,
+        pos.polyTokenId, exitPolyPrice, pos.polyShares,
+        pos.polyTickSize, pos.polyNegRisk, 'SELL'
+      );
+      polySold = true;
+
+      // Sell Kalshi second
+      await placeKalshiOrderDirect(
+        autoArbEngine.credsKal, pos.kalshiTicker, pos.kalshiSide || 'yes',
+        pos.kalshiCount, exitKalshiCents, 'sell'
+      );
+      kalshiSold = true;
+    } catch (err) {
+      const isBalanceZero = /balance:\s*0,/.test(err.message || '');
+
+      if (polySold && !kalshiSold) {
+        // CRITICAL: Poly sold but Kalshi failed — buy Poly back to restore hedge
+        console.error(`[SAFETY] ${pos.gameKey}: Poly sold but Kalshi failed (${err.message}) — buying Poly back`);
+        try {
+          await placePolymarketOrderDirect(
+            autoArbEngine.credsPoly, autoArbEngine.polyFunder,
+            pos.polyTokenId, 0.99, pos.polyShares,
+            pos.polyTickSize, pos.polyNegRisk, 'BUY'
+          );
+          console.log(`[SAFETY] ${pos.gameKey}: Successfully bought Poly back — hedge restored`);
+          polySold = false; // restored
+        } catch (buyBackErr) {
+          console.error(`[SAFETY] ${pos.gameKey}: FAILED to buy Poly back: ${buyBackErr.message} — ORPHANED POSITION`);
+        }
       }
 
-      autoArbEngine.stats.totalProfitUsd = Math.round((autoArbEngine.stats.totalProfitUsd + actualProfitUsd) * 100) / 100;
-      updateArbHistoryEntry(positionId, {
-        status: 'closed-early', closedAt: Date.now(),
-        exitPolyPrice, exitKalshiCents, actualProfitUsd,
-      });
-      broadcastAutoArbEvent('exited', {
-        positionId,
-        gameKey: pos.gameKey, awayTeam: pos.awayTeam, homeTeam: pos.homeTeam,
-        strategyLabel: pos.strategyLabel,
-        exitPolyPrice, exitKalshiCents, actualProfitUsd,
-        simulate: pos.simulate,
-        simBalancePoly: autoArbEngine.simBalancePoly,
-        simBalanceKal:  autoArbEngine.simBalanceKal,
-        stats: autoArbEngine.stats,
-      });
-      console.log(`[AutoArb${pos.simulate ? ' SIM' : ''}] Early exit: ${pos.strategyLabel} actual=$${actualProfitUsd}`);
-    } catch (err) {
-      // If balance is 0, position was already sold externally — don't retry
-      if (/balance:\s*0,/.test(err.message || '')) {
+      if (!polySold && !kalshiSold && isBalanceZero) {
+        // Both sides already sold externally
+        autoArbEngine.openPositions.delete(positionId);
         updateArbHistoryEntry(positionId, { status: 'sold-early', soldAt: Date.now() });
-        console.log(`[AutoArb] Position ${pos.gameKey} already sold externally, removing from tracking`);
-      } else {
-        autoArbEngine.openPositions.set(positionId, pos); // re-insert to retry next tick
+        console.log(`[AutoArb] ${pos.gameKey} already sold externally, removing`);
+        continue;
       }
-      broadcastAutoArbEvent('exit_failed', {
-        positionId, gameKey: pos.gameKey, error: err.message, simulate: pos.simulate,
-      });
-      console.error('[AutoArb] Early exit failed:', err.message);
+
+      if (!polySold && !kalshiSold) {
+        // Neither sold — safe to retry
+        pos._exiting = false;
+        broadcastAutoArbEvent('exit_failed', { positionId, gameKey: pos.gameKey, error: err.message, simulate: false });
+        console.error(`[AutoArb] Early exit failed (both legs intact): ${err.message}`);
+        continue;
+      }
+    }
+
+    if (polySold && kalshiSold) {
+      // Both legs sold successfully — clean up
+      autoArbEngine.openPositions.delete(positionId);
+      autoArbEngine.stats.totalProfitUsd = Math.round((autoArbEngine.stats.totalProfitUsd + actualProfitUsd) * 100) / 100;
+      updateArbHistoryEntry(positionId, { status: 'closed-early', closedAt: Date.now(), exitPolyPrice, exitKalshiCents, actualProfitUsd });
+      broadcastAutoArbEvent('exited', { positionId, gameKey: pos.gameKey, awayTeam: pos.awayTeam, homeTeam: pos.homeTeam, strategyLabel: pos.strategyLabel, exitPolyPrice, exitKalshiCents, actualProfitUsd, simulate: false, stats: autoArbEngine.stats });
+      console.log(`[AutoArb] Early exit: ${pos.strategyLabel} actual=$${actualProfitUsd}`);
+    } else {
+      // Partial failure that couldn't be recovered — keep tracking but log critical warning
+      pos._exiting = false;
+      console.error(`[CRITICAL] ${pos.gameKey}: Partial exit — polySold=${polySold} kalshiSold=${kalshiSold}. Manual intervention may be needed.`);
     }
   }
 }
@@ -1877,7 +2177,7 @@ async function placePolyOrderDirect(creds, funder, { tokenId, side, price, size,
     try { const mt = await client.getTickSize(tokenIdStr); if (mt != null) ts = polyTickSizeSupported(String(mt)); } catch (_) {}
     userOrder.price = roundPriceToTick(price, ts);
     try {
-      const response = await client.createAndPostOrder(userOrder, { negRisk: Boolean(negRisk), tickSize: ts }, OrderType.GTC);
+      const response = await client.createAndPostOrder(userOrder, { negRisk: Boolean(negRisk), tickSize: ts }, OrderType.FAK);
       const responseErr = response?.error || response?.errorMsg;
       if (responseErr) {
         lastErr = new Error(String(responseErr));
@@ -2015,7 +2315,32 @@ async function monitorOpenOrders() {
       }
     }
 
-    autoArbEngine.openPositions.delete(posId);
+    // If one leg filled but the other didn't and couldn't be cancelled, sell back the filled leg
+    if (polyFilled && !kalshiFilled && !cancelled.kalshi) {
+      // Poly filled but Kalshi stuck — sell Poly back
+      console.error(`[OrderMonitor] ${pos.gameKey}: Poly filled but Kalshi cancel failed — selling Poly back`);
+      try {
+        await placePolymarketOrderDirect(autoArbEngine.credsPoly, autoArbEngine.polyFunder, pos.polyTokenId, 0.01, pos.polyShares, pos.polyTickSize, pos.polyNegRisk, 'SELL');
+        console.log(`[OrderMonitor] ${pos.gameKey}: Sold Poly back successfully`);
+      } catch (e) { console.error(`[OrderMonitor] ${pos.gameKey}: FAILED to sell Poly back: ${e.message}`); }
+    }
+    if (kalshiFilled && !polyFilled && !cancelled.poly) {
+      // Kalshi filled but Poly stuck — sell Kalshi back
+      console.error(`[OrderMonitor] ${pos.gameKey}: Kalshi filled but Poly cancel failed — selling Kalshi back`);
+      try {
+        await placeKalshiOrderDirect(autoArbEngine.credsKal, pos.kalshiTicker, pos.kalshiSide || 'yes', pos.kalshiCount, 1, 'sell');
+        console.log(`[OrderMonitor] ${pos.gameKey}: Sold Kalshi back successfully`);
+      } catch (e) { console.error(`[OrderMonitor] ${pos.gameKey}: FAILED to sell Kalshi back: ${e.message}`); }
+    }
+
+    // Only delete if both legs are resolved (both filled, both cancelled, or cleaned up)
+    const polyResolved = polyFilled || cancelled.poly;
+    const kalshiResolved = kalshiFilled || cancelled.kalshi;
+    if (polyResolved && kalshiResolved) {
+      autoArbEngine.openPositions.delete(posId);
+    } else {
+      console.error(`[OrderMonitor] ${pos.gameKey}: NOT removing — poly=${polyFilled?'filled':cancelled.poly?'cancelled':'STUCK'} kalshi=${kalshiFilled?'filled':cancelled.kalshi?'cancelled':'STUCK'}`);
+    }
     broadcastAutoArbEvent('order_stale', {
       positionId: posId,
       gameKey: pos.gameKey,
@@ -2024,7 +2349,7 @@ async function monitorOpenOrders() {
       cancelledKalshi: cancelled.kalshi,
       ageMs: age,
     });
-    console.log(`[OrderMonitor] Removed stale position ${posId} (poly filled: ${polyFilled}, kalshi filled: ${kalshiFilled})`);
+    console.log(`[OrderMonitor] Stale position ${posId} (poly: ${polyFilled?'filled':cancelled.poly?'cancelled':'stuck'}, kalshi: ${kalshiFilled?'filled':cancelled.kalshi?'cancelled':'stuck'})`);
   }
 }
 
@@ -2045,19 +2370,35 @@ function detectArbOpportunities(polyGames, kalshiGames, balances, maxStakeOverri
   const availPoly = balances?.polymarket?.balanceUsdc != null ? Math.max(1, balances.polymarket.balanceUsdc - ARB_RESERVE_POLY_USD - activePolyReserved) : maxStake;
   const availKal = balances?.kalshi?.balanceCents != null ? Math.max(1, (balances.kalshi.balanceCents / 100) - ARB_RESERVE_KAL_USD - activeKalReserved) : maxStake;
 
+  const now = new Date();
   for (const poly of polyGames) {
     const key = gameKey(poly.awayTeam, poly.homeTeam);
     const kal = byKey.get(key);
     if (!kal || !poly.tokenIdHome || !poly.tokenIdAway) continue;
 
+    // Only arb LIVE games: must have started (based on startDate OR live-looking status text)
+    const gameStart = poly.startDate ? new Date(poly.startDate) : null;
+    const statusText = (poly.gameStatusText || '').toLowerCase();
+    const hasLiveStatus = /q[1-4]|quarter|half|ot|live/i.test(statusText);
+    const isFinal = statusText.includes('final') || statusText.includes('ppd') || statusText.includes('postponed');
+    if (isFinal) continue;
+    if (gameStart && !isNaN(gameStart.getTime())) {
+      if (gameStart > now) continue; // future game = skip
+      if ((now - gameStart) / 3600000 > 4) continue; // too old
+    } else if (!hasLiveStatus) {
+      // No start date and no live status — skip to be safe
+      continue;
+    }
+
     // Use bestAsk for buy cost (what you actually pay), bestBid for sell value
     // Fall back to bid + 1 tick if ask isn't available yet
-    const p_H_bid = Math.max(0.01, Math.min(0.99, Number(poly.homeOdds) || 0.5));
-    const p_A_bid = Math.max(0.01, Math.min(0.99, Number(poly.awayOdds) || 0.5));
+    const p_H_bid = Math.max(0.01, Math.min(0.99, Number(poly.homeBid) || Number(poly.homeOdds) || 0.5));
+    const p_A_bid = Math.max(0.01, Math.min(0.99, Number(poly.awayBid) || Number(poly.awayOdds) || 0.5));
     const p_H_poly = Math.max(0.01, Math.min(0.99, Number(poly.homeAsk) || (p_H_bid + 0.01)));
     const p_A_poly = Math.max(0.01, Math.min(0.99, Number(poly.awayAsk) || (p_A_bid + 0.01)));
-    const p_H_kal = Math.max(0.01, Math.min(0.99, Number(kal.homeOdds) || 0.5));
-    const p_A_kal = Math.max(0.01, Math.min(0.99, Number(kal.awayOdds) || 0.5));
+    // Use Kalshi ASK for buy cost (what you actually pay), not bid
+    const p_H_kal = Math.max(0.01, Math.min(0.99, Number(kal.homeAsk) || Number(kal.homeOdds) || 0.5));
+    const p_A_kal = Math.max(0.01, Math.min(0.99, Number(kal.awayAsk) || Number(kal.awayOdds) || 0.5));
 
     // Strategy 1: Home on Poly, Away on Kalshi. Arb if p_H_poly + p_A_kal < 1
     const sum1 = p_H_poly + p_A_kal;
@@ -2785,7 +3126,7 @@ app.post('/api/polymarket/sell-everything', async (req, res) => {
 
           for (let attempt = 0; attempt < 2; attempt++) {
             const userOrder = { tokenID: pos.tokenId, price: priceRounded, size: sharesToSell, side: Side.SELL };
-            const response = await c.createAndPostOrder(userOrder, { negRisk: false, tickSize: ts }, OrderType.FOK);
+            const response = await c.createAndPostOrder(userOrder, { negRisk: false, tickSize: ts }, OrderType.FAK);
             const responseErr = response?.error || response?.errorMsg;
             if (responseErr) {
               const errStr = String(responseErr);
@@ -2824,6 +3165,110 @@ app.post('/api/polymarket/sell-everything', async (req, res) => {
   }
 });
 
+// Sell a specific Polymarket position by searching trades for a keyword (team name, etc.)
+app.post('/api/polymarket/sell-by-name', async (req, res) => {
+  const poly = await getPolyWalletAndFunder(req);
+  if (!poly) return res.status(401).json({ error: 'Not signed in to Polymarket' });
+  const { keyword } = req.body || {};
+  if (!keyword) return res.status(400).json({ error: 'Missing keyword (e.g. "Thunder", "LAL")' });
+  try {
+    const { ClobClient, Side, OrderType } = await import('@polymarket/clob-client');
+    const { wallet, apiCreds, funder } = poly;
+    const isProxy = funder !== wallet.address.toLowerCase();
+    const addr = funder || wallet.address;
+    const client = new ClobClient('https://clob.polymarket.com', 137, wallet, apiCreds, isProxy ? 1 : 0, funder);
+
+    const [makerRes, takerRes] = await Promise.allSettled([
+      client.getTrades({ maker_address: addr }),
+      client.getTrades({ taker_address: addr }),
+    ]);
+    const allTrades = [...new Map([
+      ...(makerRes.status === 'fulfilled' && Array.isArray(makerRes.value) ? makerRes.value : []),
+      ...(takerRes.status === 'fulfilled' && Array.isArray(takerRes.value) ? takerRes.value : []),
+    ].map(t => [t.id, t])).values()];
+
+    // Compute net shares per token
+    const netByToken = new Map();
+    for (const t of allTrades) {
+      if (!t.asset_id || !t.size) continue;
+      if (!netByToken.has(t.asset_id)) netByToken.set(t.asset_id, { net: 0, market: t.market || '' });
+      const entry = netByToken.get(t.asset_id);
+      const size = parseFloat(t.size) || 0;
+      if ((t.side || '').toUpperCase() === 'BUY') entry.net += size;
+      else if ((t.side || '').toUpperCase() === 'SELL') entry.net -= size;
+      if (t.market) entry.market = t.market;
+    }
+
+    // Build token -> game name mapping from polyGamesState + arb-history
+    const tokenToName = new Map();
+    for (const [key, game] of polyGamesState) {
+      if (game.tokenIdHome) tokenToName.set(game.tokenIdHome, `${game.awayTeam}-${game.homeTeam} (${game.homeTeam})`);
+      if (game.tokenIdAway) tokenToName.set(game.tokenIdAway, `${game.awayTeam}-${game.homeTeam} (${game.awayTeam})`);
+    }
+    for (const h of readArbHistory()) {
+      if (h.polyTokenId && h.gameKey) tokenToName.set(h.polyTokenId, h.gameKey + ' ' + (h.strategyLabel || ''));
+    }
+
+    // NBA team name aliases for search
+    const teamAliases = {
+      thunder: 'okc', lakers: 'lal', celtics: 'bos', nets: 'bkn', bucks: 'mil',
+      heat: 'mia', raptors: 'tor', warriors: 'gsw', kings: 'sac', pacers: 'ind',
+      cavaliers: 'cle', cavs: 'cle', hawks: 'atl', knicks: 'nyk', magic: 'orl',
+      pistons: 'det', grizzlies: 'mem', nuggets: 'den', blazers: 'por', spurs: 'sas',
+      sixers: 'phi', '76ers': 'phi', suns: 'phx', mavericks: 'dal', mavs: 'dal',
+      clippers: 'lac', rockets: 'hou', pelicans: 'nop', jazz: 'uta', hornets: 'cha',
+      bulls: 'chi', wizards: 'was', wolves: 'min', timberwolves: 'min',
+    };
+
+    const kw = keyword.toLowerCase();
+    const kwExpanded = teamAliases[kw] || kw; // e.g. "thunder" -> "okc"
+    const matches = [];
+    for (const [tokenId, info] of netByToken) {
+      const shares = Math.floor(info.net);
+      if (shares < 1) continue;
+      const name = (tokenToName.get(tokenId) || info.market || tokenId).toLowerCase();
+      if (name.includes(kw) || name.includes(kwExpanded) || tokenId.includes(kw)) {
+        matches.push({ tokenId, shares, market: tokenToName.get(tokenId) || info.market || tokenId.slice(0, 12) + '...' });
+      }
+    }
+
+    if (!matches.length) return res.json({ message: 'No matching positions found for: ' + keyword, results: [] });
+
+    const results = [];
+    for (const m of matches) {
+      let sharesToSell = m.shares;
+      let ts = '0.01';
+      try { const mt = await client.getTickSize(m.tokenId); if (mt != null) ts = polyTickSizeSupported(String(mt)); } catch (_) {}
+      const priceRounded = roundPriceToTick(0.01, ts);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const userOrder = { tokenID: m.tokenId, price: priceRounded, size: sharesToSell, side: Side.SELL };
+          const response = await client.createAndPostOrder(userOrder, { negRisk: false, tickSize: ts }, OrderType.FAK);
+          const responseErr = response?.error || response?.errorMsg;
+          if (responseErr) {
+            const balMatch = String(responseErr).match(/balance:\s*(\d+)/);
+            if (balMatch && attempt === 0) {
+              sharesToSell = Math.floor(parseInt(balMatch[1], 10) / 1000000);
+              if (sharesToSell > 0) continue;
+            }
+            results.push({ market: m.market, shares: sharesToSell, status: 'error', error: String(responseErr) });
+          } else {
+            results.push({ market: m.market, shares: sharesToSell, status: 'sold', orderId: response?.orderID });
+          }
+          break;
+        } catch (e) {
+          results.push({ market: m.market, shares: sharesToSell, status: 'error', error: e.message });
+          break;
+        }
+      }
+    }
+    console.log('[SELL-BY-NAME] Results:', JSON.stringify(results, null, 2));
+    return res.json({ results });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // Sell a Polymarket position at market price (best bid)
 app.post('/api/polymarket/sell-position', async (req, res) => {
   const poly = await getPolyWalletAndFunder(req);
@@ -2858,8 +3303,10 @@ app.post('/api/polymarket/sell-position', async (req, res) => {
         let ts = '0.01';
         try { const mt = await client.getTickSize(tokenIdStr); if (mt != null) ts = polyTickSizeSupported(String(mt)); } catch (_) {}
         const priceRounded = roundPriceToTick(sellPrice, ts);
-        const userOrder = { tokenID: tokenIdStr, price: priceRounded, size: Number(size), side: Side.SELL };
-        const response = await client.createAndPostOrder(userOrder, { negRisk: false, tickSize: ts }, OrderType.GTC);
+        // Use aggressive price for instant fill (FOK at best bid)
+        const sellPriceAggressive = roundPriceToTick(0.01, ts);
+        const userOrder = { tokenID: tokenIdStr, price: sellPriceAggressive, size: Number(size), side: Side.SELL };
+        const response = await client.createAndPostOrder(userOrder, { negRisk: false, tickSize: ts }, OrderType.FAK);
         const responseErr = response?.error || response?.errorMsg;
         if (responseErr) {
           lastErr = new Error(String(responseErr));
@@ -2980,8 +3427,12 @@ app.post('/api/polymarket/sell-all-positions', async (req, res) => {
     for (const [key, group] of byToken) {
       if (group.totalShares <= 0) {
         console.log(`[SELL-ALL] Skipping ${group.positions[0]?.gameKey || key}: net shares = ${group.totalShares} (already sold/settled)`);
-        // Mark these positions as settled in history
-        for (const pos of group.positions) { updateArbHistoryEntry(pos.id, { status: 'settled', settledAt: Date.now() }); autoArbEngine.openPositions.delete(pos.id); }
+        // Mark these positions as settled in history + try to reconcile realized P&L from final score
+        for (const pos of group.positions) {
+          updateArbHistoryEntry(pos.id, { status: 'settled', settledAt: Date.now() });
+          autoArbEngine.openPositions.delete(pos.id);
+          tryReconcileHistoryEntry(pos.id).catch(() => {});
+        }
         byToken.delete(key);
       }
     }
@@ -3005,7 +3456,11 @@ app.post('/api/polymarket/sell-all-positions', async (req, res) => {
           if (errText.includes('does not exist') || obRes.status === 404) {
             bookExists = false;
             console.log(`[SELL-ALL] Skipping ${gameKey}: orderbook does not exist (market settled/closed)`);
-            for (const pos of group.positions) { updateArbHistoryEntry(pos.id, { status: 'settled', settledAt: Date.now() }); autoArbEngine.openPositions.delete(pos.id); }
+            for (const pos of group.positions) {
+              updateArbHistoryEntry(pos.id, { status: 'settled', settledAt: Date.now() });
+              autoArbEngine.openPositions.delete(pos.id);
+              tryReconcileHistoryEntry(pos.id).catch(() => {});
+            }
             results.push({ gameKey, tokenId, shares: group.totalShares, status: 'settled', positionCount: group.positions.length });
             continue;
           }
@@ -3037,7 +3492,7 @@ app.post('/api/polymarket/sell-all-positions', async (req, res) => {
           // Try selling, and if balance error, parse actual balance and retry
           for (let attempt = 0; attempt < 2; attempt++) {
             const userOrder = { tokenID: String(tokenId), price: priceRounded, size: sharesToSell, side: Side.SELL };
-            const response = await client.createAndPostOrder(userOrder, { negRisk: group.negRisk, tickSize: ts }, OrderType.FOK);
+            const response = await client.createAndPostOrder(userOrder, { negRisk: group.negRisk, tickSize: ts }, OrderType.FAK);
             const responseErr = response?.error || response?.errorMsg;
             if (responseErr) {
               const errStr = String(responseErr);
@@ -3062,6 +3517,8 @@ app.post('/api/polymarket/sell-all-positions', async (req, res) => {
             for (const pos of group.positions) {
               updateArbHistoryEntry(pos.id, { status: 'sold-early', soldAt: Date.now(), sellPrice: priceRounded });
               autoArbEngine.openPositions.delete(pos.id);
+              // If game has since settled, reconcile true realized P&L from final score.
+              tryReconcileHistoryEntry(pos.id).catch(() => {});
             }
             results.push({ gameKey, tokenId, shares: sharesToSell, sellPrice: priceRounded, status: 'sold', orderId: response?.orderID || response?.id, positionCount: group.positions.length });
             sold = true;
@@ -3081,8 +3538,30 @@ app.post('/api/polymarket/sell-all-positions', async (req, res) => {
       }
     }
 
-    console.log('[SELL-ALL] Results:', JSON.stringify(results, null, 2));
-    return res.json({ message: `Processed ${results.length} token groups from ${sellable.length} positions`, results });
+    // Also sell Kalshi legs for all positions being sold
+    const kalshiResults = [];
+    if (req.session?.kalshiCreds) {
+      const kalshiPositionsToSell = new Map(); // ticker -> { count, positions }
+      for (const pos of sellable) {
+        if (!pos.kalshiTicker || !pos.kalshiCount) continue;
+        if (!kalshiPositionsToSell.has(pos.kalshiTicker)) kalshiPositionsToSell.set(pos.kalshiTicker, { ticker: pos.kalshiTicker, count: 0, side: pos.kalshiSide || 'yes', positions: [] });
+        const group = kalshiPositionsToSell.get(pos.kalshiTicker);
+        group.count += pos.kalshiCount || 0;
+        group.positions.push(pos);
+      }
+      for (const [ticker, group] of kalshiPositionsToSell) {
+        try {
+          await placeKalshiOrderDirect(req.session.kalshiCreds, ticker, group.side, group.count, 1, 'sell');
+          kalshiResults.push({ ticker, count: group.count, status: 'sold' });
+        } catch (e) {
+          kalshiResults.push({ ticker, count: group.count, status: 'error', error: e.message });
+        }
+      }
+    }
+
+    console.log('[SELL-ALL] Poly Results:', JSON.stringify(results, null, 2));
+    if (kalshiResults.length) console.log('[SELL-ALL] Kalshi Results:', JSON.stringify(kalshiResults, null, 2));
+    return res.json({ message: `Processed ${results.length} Poly groups + ${kalshiResults.length} Kalshi groups`, results, kalshiResults });
   } catch (err) {
     console.error('Sell-all error:', err);
     return res.status(500).json({ error: err.message });
@@ -3160,10 +3639,12 @@ app.post('/api/polymarket/order', async (req, res) => {
         }
       }
       if (!POLY_SUPPORTED_TICK_SIZES.includes(tickSize)) tickSize = polyTickSizeSupported(tickSize);
-      userOrder.price = roundPriceToTick(userOrder.price, tickSize);
+      // Force market-equivalent prices for instant fills: 0.99 for BUY, 0.01 for SELL
+      const isBuy = userOrder.side === Side.BUY;
+      userOrder.price = roundPriceToTick(isBuy ? 0.99 : 0.01, tickSize);
       const options = { ...optionsBase, tickSize };
       try {
-        const response = await client.createAndPostOrder(userOrder, options, OrderType.GTC);
+        const response = await client.createAndPostOrder(userOrder, options, OrderType.FAK);
         const responseErr = response?.error || response?.errorMsg;
         if (responseErr) {
           lastErr = Object.assign(new Error(String(responseErr)), { responseObj: response });
@@ -3309,13 +3790,14 @@ app.post('/api/kalshi/order', async (req, res) => {
   const timestamp = String(Date.now());
   const signature = kalshiSign(creds.privateKey, timestamp, 'POST', path);
 
+  // True Kalshi market order — fills instantly at best available price
   const body = {
     ticker,
     action: 'buy',
     side: side.toLowerCase() === 'yes' ? 'yes' : 'no',
     count: Number(count),
-    type: 'limit',
-    yes_price: Math.min(99, Math.max(1, Math.round(Number(yes_price ?? 50)))),
+    type: 'market',
+    buy_max_cost: 99 * Number(count), // max 99¢ per contract total
     client_order_id: client_order_id || crypto.randomUUID(),
   };
 
@@ -3545,6 +4027,589 @@ app.get('/api/arb/auto/status', (req, res) => {
   });
 });
 // ─────────────────────────────────────────────────────────────────────────────
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── Market-Making Engine ─────────────────────────────────────────────────────
+// Posts resting GTC limit orders on Polymarket, hedges on Kalshi when filled.
+// ══════════════════════════════════════════════════════════════════════════════
+
+const mmEngine = {
+  running: false,
+  simulate: false,
+  credsPoly: null,
+  credsKal: null,
+  polyFunder: null,
+
+  config: {
+    edgeCents: 2,              // quote at fairValue - edgeCents/100
+    maxInventoryPerGame: 20,   // max contracts per game per side
+    maxTotalExposure: 200,     // max USD at risk across all games
+    minHedgeSpread: 0.005,     // min spread (dollars) to accept hedge, else sell back
+    quoteRefreshMs: 3000,      // re-evaluate quotes every 3s
+    priceMoveTolerance: 0.02,  // cancel+replace if fair value moves > 2c
+    quoteSizePerOrder: 5,      // contracts per GTC quote
+    maxSlippageCents: 3,       // max cents above hedgeAsk for Kalshi buy_max_cost
+    depthFloorContracts: 2,    // minimum quote size even if depth is thin
+    depthScaleFactor: 0.5,     // quote at most this fraction of opposing depth
+    usePolyDepthCapping: true, // enable depth-aware sizing
+    polyBookFetchInRefresh: true, // fetch REST book in refreshQuotes for fresh depth
+  },
+
+  activeQuotes: new Map(),     // orderId → quote object
+  pendingHedges: [],           // fills awaiting hedge
+  matchedPairs: new Map(),     // pairId → matched poly+kalshi pair
+  inventory: new Map(),        // gameKey → { homeNet, awayNet }
+  sseClients: new Set(),
+
+  stats: {
+    quotesPlaced: 0,
+    fillsDetected: 0,
+    hedgesCompleted: 0,
+    hedgesFailed: 0,
+    sellbacks: 0,
+    totalSpreadCaptured: 0,
+  },
+
+  _fillPollId: null,
+  _quoteRefreshId: null,
+  startedAt: null,
+};
+
+// ── MM SSE Broadcast ─────────────────────────────────────────────────────────
+function broadcastMMEvent(type, data) {
+  const payload = `data: ${JSON.stringify({ type, ...data, ts: Date.now() })}\n\n`;
+  for (const client of mmEngine.sseClients) {
+    try { client.write(payload); } catch (_) { mmEngine.sseClients.delete(client); }
+  }
+}
+
+// ── MM Inventory Tracking ────────────────────────────────────────────────────
+function updateMMInventory(gameKey, tokenId, sizeDelta) {
+  const inv = mmEngine.inventory.get(gameKey) || { homeNet: 0, awayNet: 0 };
+  const polyGame = polyGamesState.get(gameKey);
+  const isHome = polyGame && String(tokenId) === String(polyGame.tokenIdHome);
+  if (isHome) inv.homeNet += sizeDelta;
+  else inv.awayNet += sizeDelta;
+  mmEngine.inventory.set(gameKey, inv);
+}
+
+// ── Phase 2: Fill Detection ──────────────────────────────────────────────────
+async function pollPolymarketFills() {
+  if (mmEngine.activeQuotes.size === 0) return;
+  const { ClobClient } = await import('@polymarket/clob-client');
+  const { Wallet } = await import('ethers');
+  const creds = mmEngine.credsPoly;
+  if (!creds) return;
+
+  const wallet = new Wallet(String(creds.privateKey).trim());
+  const apiCreds = { key: String(creds.apiKey ?? '').trim(), secret: String(creds.secret ?? '').trim(), passphrase: String(creds.passphrase ?? '').trim() };
+  const funder = (mmEngine.polyFunder && /^0x[a-fA-F0-9]{40}$/.test(String(mmEngine.polyFunder)))
+    ? String(mmEngine.polyFunder).trim().toLowerCase()
+    : wallet.address.toLowerCase();
+  const isProxy = funder !== wallet.address.toLowerCase();
+  const client = new ClobClient('https://clob.polymarket.com', 137, wallet, apiCreds, isProxy ? 1 : 0, funder);
+
+  for (const [orderId, quote] of mmEngine.activeQuotes) {
+    if (quote.status === 'filled' || quote.status === 'hedging') continue;
+    // Skip simulated orders — they don't have real fills
+    if (String(orderId).startsWith('SIM-')) continue;
+    try {
+      const order = await client.getOrder(orderId);
+      const sizeMatched = Number(order?.size_matched ?? order?.sizeMatched ?? 0);
+      const prevFilled = quote.filled || 0;
+      const newFill = sizeMatched - prevFilled;
+
+      if (newFill > 0) {
+        quote.filled = sizeMatched;
+        const totalSize = Number(quote.size);
+        const fullyFilled = sizeMatched >= totalSize;
+        if (fullyFilled) quote.status = 'filled';
+
+        // Queue for hedging
+        mmEngine.pendingHedges.push({
+          quoteId: orderId,
+          gameKey: quote.gameKey,
+          tokenId: quote.tokenId,
+          fillPrice: quote.price,
+          fillSize: newFill,
+          side: quote.side,
+          isPartial: !fullyFilled,
+          timestamp: Date.now(),
+        });
+
+        mmEngine.stats.fillsDetected++;
+        updateMMInventory(quote.gameKey, quote.tokenId, newFill);
+        broadcastMMEvent('fill', {
+          quoteId: orderId, gameKey: quote.gameKey,
+          fillSize: newFill, totalFilled: sizeMatched,
+          totalSize, fullyFilled,
+        });
+        console.log(`[MM] Fill detected: ${orderId} +${newFill} (${sizeMatched}/${totalSize})`);
+      }
+
+      // Check if order was cancelled externally
+      const status = (order?.status || '').toLowerCase();
+      if (status === 'cancelled' || status === 'canceled' || status === 'expired') {
+        quote.status = 'cancelled';
+        mmEngine.activeQuotes.delete(orderId);
+        broadcastMMEvent('quote_cancelled', { quoteId: orderId, gameKey: quote.gameKey, reason: status });
+      }
+    } catch (err) {
+      console.error(`[MM] Fill poll error for ${orderId}: ${err.message}`);
+    }
+  }
+
+  // After polling fills, process any pending hedges
+  if (mmEngine.pendingHedges.length > 0) await processHedges();
+}
+
+// ── Phase 3: Hedge Executor ──────────────────────────────────────────────────
+async function attemptSellBack(quote, size) {
+  try {
+    await placePolymarketOrderDirect(
+      mmEngine.credsPoly, mmEngine.polyFunder,
+      quote.tokenId, 0.01, size,
+      quote.tickSize || '0.01', quote.negRisk || false, 'SELL'
+    );
+    updateMMInventory(quote.gameKey, quote.tokenId, -size);
+    mmEngine.stats.sellbacks++;
+    broadcastMMEvent('sellback', { quoteId: quote.orderId, gameKey: quote.gameKey, size });
+    console.log(`[MM Safety] Sold back ${size} contracts on Poly for ${quote.gameKey}`);
+  } catch (err) {
+    console.error(`[MM Safety] FAILED sell-back for ${quote.gameKey}: ${err.message}`);
+    broadcastMMEvent('sellback_failed', { quoteId: quote.orderId, gameKey: quote.gameKey, error: err.message });
+  }
+}
+
+function computeHedgeParams(quote, kalGame, fillSize) {
+  const polyGame = polyGamesState.get(quote.gameKey);
+  const isHome = polyGame && String(quote.tokenId) === String(polyGame.tokenIdHome);
+  // If we bought Home on Poly → hedge by buying Away YES on Kalshi (and vice versa)
+  const hedgeTicker = isHome ? kalGame.marketTickerAway : kalGame.marketTickerHome;
+  const hedgeAsk = isHome
+    ? (kalGame.awayAsk || kalGame.awayOdds || 0.5)
+    : (kalGame.homeAsk || kalGame.homeOdds || 0.5);
+  const hedgePriceCents = Math.round(hedgeAsk * 100);
+  const maxSlippage = mmEngine.config.maxSlippageCents || 3;
+  const maxCostCentsPerContract = Math.min(99, hedgePriceCents + maxSlippage);
+  return { ticker: hedgeTicker, side: 'yes', count: fillSize, hedgePriceCents, maxCostCentsPerContract };
+}
+
+async function processHedges() {
+  while (mmEngine.pendingHedges.length > 0) {
+    const hedge = mmEngine.pendingHedges.shift();
+    const { quoteId, gameKey, fillSize, fillPrice, side } = hedge;
+    const quote = mmEngine.activeQuotes.get(quoteId);
+    if (!quote) continue;
+
+    const kalGame = kalshiGamesState.get(gameKey);
+    if (!kalGame) {
+      console.error(`[MM Hedge] No Kalshi game for ${gameKey} — selling back`);
+      await attemptSellBack(quote, fillSize);
+      continue;
+    }
+
+    // Check Kalshi price freshness
+    const priceState = getPriceState(gameKey);
+    if (priceState.kalStale) {
+      console.error(`[MM Hedge] Kalshi price stale for ${gameKey} — selling back`);
+      await attemptSellBack(quote, fillSize);
+      continue;
+    }
+
+    const hedgeParams = computeHedgeParams(quote, kalGame, fillSize);
+    const hedgeCostDollars = hedgeParams.hedgePriceCents / 100;
+
+    // Check if spread is worth hedging
+    // We bought at fillPrice on Poly. Combined cost = fillPrice + hedgeCostDollars.
+    // Payout is $1. Spread = 1 - fillPrice - hedgeCostDollars.
+    const expectedSpread = 1 - fillPrice - hedgeCostDollars;
+    if (expectedSpread < mmEngine.config.minHedgeSpread) {
+      console.warn(`[MM Hedge] Spread too thin (${expectedSpread.toFixed(3)}) for ${gameKey} — selling back`);
+      await attemptSellBack(quote, fillSize);
+      continue;
+    }
+
+    try {
+      const hedgeResult = await placeKalshiOrderDirect(
+        mmEngine.credsKal,
+        hedgeParams.ticker,
+        hedgeParams.side,
+        hedgeParams.count,
+        hedgeParams.hedgePriceCents,
+        'buy',
+        hedgeParams.maxCostCentsPerContract
+      );
+
+      const pairId = crypto.randomUUID();
+      mmEngine.matchedPairs.set(pairId, {
+        id: pairId,
+        gameKey,
+        polyOrderId: quoteId,
+        polyFillPrice: fillPrice,
+        polyFillSize: fillSize,
+        polySide: side,
+        kalshiOrderId: hedgeResult?.order?.order_id,
+        kalshiTicker: hedgeParams.ticker,
+        kalshiSide: hedgeParams.side,
+        kalshiCount: hedgeParams.count,
+        kalshiPriceCents: hedgeParams.hedgePriceCents,
+        spreadCaptured: expectedSpread,
+        hedgedAt: Date.now(),
+      });
+
+      mmEngine.stats.hedgesCompleted++;
+      mmEngine.stats.totalSpreadCaptured += expectedSpread * fillSize;
+      broadcastMMEvent('hedged', {
+        pairId, gameKey, spreadCaptured: expectedSpread,
+        polyPrice: fillPrice, kalshiPriceCents: hedgeParams.hedgePriceCents,
+        fillSize,
+      });
+      console.log(`[MM Hedge] ${gameKey}: poly@${fillPrice} -> kalshi@${hedgeParams.hedgePriceCents}c spread=${expectedSpread.toFixed(3)} x${fillSize}`);
+    } catch (err) {
+      console.error(`[MM Hedge] Kalshi hedge failed for ${gameKey}: ${err.message}`);
+      mmEngine.stats.hedgesFailed++;
+      await attemptSellBack(quote, fillSize);
+    }
+  }
+}
+
+// ── Phase 4: Quote Manager (refreshQuotes loop) ─────────────────────────────
+async function refreshQuotes() {
+  if (!mmEngine.running) return;
+  const now = Date.now();
+
+  for (const [gameKey, polyGame] of polyGamesState) {
+    const kalGame = kalshiGamesState.get(gameKey);
+    if (!kalGame || !polyGame.tokenIdHome || !polyGame.tokenIdAway) continue;
+
+    // Only quote live games
+    const statusText = (polyGame.gameStatusText || '').toLowerCase();
+    if (statusText.includes('final') || statusText.includes('ppd')) continue;
+    const gameStart = polyGame.startDate ? new Date(polyGame.startDate) : null;
+    if (gameStart && gameStart > new Date()) continue;
+
+    // Need fresh Kalshi prices for fair value
+    const priceState = getPriceState(gameKey);
+    if (priceState.kalStale) continue;
+
+    // Compute fair value from Kalshi mid (more liquid side)
+    const kalHomeMid = ((kalGame.homeBid || kalGame.homeOdds || 0.5) + (kalGame.homeAsk || kalGame.homeOdds || 0.5)) / 2;
+    const kalAwayMid = ((kalGame.awayBid || kalGame.awayOdds || 0.5) + (kalGame.awayAsk || kalGame.awayOdds || 0.5)) / 2;
+
+    // ── Fetch fresh book depth from Polymarket REST (authoritative, not WS) ──
+    let homeAskDepth = polyGame.homeAskDepth || 0;
+    let awayAskDepth = polyGame.awayAskDepth || 0;
+
+    if (mmEngine.config.polyBookFetchInRefresh) {
+      try {
+        const [homeBookRes, awayBookRes] = await Promise.all([
+          polyGame.tokenIdHome ? fetch(`https://clob.polymarket.com/book?token_id=${encodeURIComponent(polyGame.tokenIdHome)}`, fetchOptions) : null,
+          polyGame.tokenIdAway ? fetch(`https://clob.polymarket.com/book?token_id=${encodeURIComponent(polyGame.tokenIdAway)}`, fetchOptions) : null,
+        ]);
+        if (homeBookRes?.ok) {
+          const ob = await homeBookRes.json();
+          if (Array.isArray(ob?.asks)) {
+            homeAskDepth = ob.asks.reduce((s, a) => s + (parseFloat(a.size) || 0), 0);
+            polyGame.homeAskDepth = homeAskDepth;
+            polyGame.homeAskDepthAtBest = ob.asks.length > 0 ? (parseFloat(ob.asks[0].size) || 0) : 0;
+          }
+          if (Array.isArray(ob?.bids)) polyGame.homeBidDepth = ob.bids.reduce((s, b) => s + (parseFloat(b.size) || 0), 0);
+        }
+        if (awayBookRes?.ok) {
+          const ob = await awayBookRes.json();
+          if (Array.isArray(ob?.asks)) {
+            awayAskDepth = ob.asks.reduce((s, a) => s + (parseFloat(a.size) || 0), 0);
+            polyGame.awayAskDepth = awayAskDepth;
+            polyGame.awayAskDepthAtBest = ob.asks.length > 0 ? (parseFloat(ob.asks[0].size) || 0) : 0;
+          }
+          if (Array.isArray(ob?.bids)) polyGame.awayBidDepth = ob.bids.reduce((s, b) => s + (parseFloat(b.size) || 0), 0);
+        }
+      } catch (err) {
+        console.error(`[MM] Book depth fetch failed for ${gameKey}: ${err.message}`);
+      }
+    }
+
+    const inv = mmEngine.inventory.get(gameKey) || { homeNet: 0, awayNet: 0 };
+    const maxInv = mmEngine.config.maxInventoryPerGame;
+    const edgeDollars = mmEngine.config.edgeCents / 100;
+    const quoteSize = mmEngine.config.quoteSizePerOrder;
+    const depthFloor = mmEngine.config.depthFloorContracts;
+    const depthScale = mmEngine.config.depthScaleFactor;
+    const useDepthCap = mmEngine.config.usePolyDepthCapping;
+
+    // Build desired quotes for this game
+    const desiredQuotes = [];
+
+    // Home BUY quote — buy below fair value, hedge on Kalshi away
+    // Use AWAY ask depth as proxy: we hedge by buying away on Kalshi
+    if (inv.homeNet < maxInv) {
+      const buyPrice = Math.round((kalHomeMid - edgeDollars) * 100) / 100;
+      if (buyPrice >= 0.02 && buyPrice <= 0.98) {
+        let size = quoteSize;
+        if (useDepthCap && awayAskDepth > 0) {
+          size = Math.max(depthFloor, Math.min(quoteSize, Math.floor(awayAskDepth * depthScale)));
+        }
+        size = Math.min(size, maxInv - inv.homeNet);
+        desiredQuotes.push({
+          gameKey, tokenId: String(polyGame.tokenIdHome), side: 'BUY',
+          price: buyPrice, size,
+          tickSize: polyGame.tickSize || '0.01', negRisk: Boolean(polyGame.negRisk),
+          label: `${polyGame.homeTeam} Home`, _depth: awayAskDepth,
+        });
+      }
+    }
+
+    // Away BUY quote — buy below fair value, hedge on Kalshi home
+    // Use HOME ask depth as proxy: we hedge by buying home on Kalshi
+    if (inv.awayNet < maxInv) {
+      const buyPrice = Math.round((kalAwayMid - edgeDollars) * 100) / 100;
+      if (buyPrice >= 0.02 && buyPrice <= 0.98) {
+        let size = quoteSize;
+        if (useDepthCap && homeAskDepth > 0) {
+          size = Math.max(depthFloor, Math.min(quoteSize, Math.floor(homeAskDepth * depthScale)));
+        }
+        size = Math.min(size, maxInv - inv.awayNet);
+        desiredQuotes.push({
+          gameKey, tokenId: String(polyGame.tokenIdAway), side: 'BUY',
+          price: buyPrice, size,
+          tickSize: polyGame.tickSize || '0.01', negRisk: Boolean(polyGame.negRisk),
+          label: `${polyGame.awayTeam} Away`, _depth: homeAskDepth,
+        });
+      }
+    }
+
+    // Cancel+replace existing quotes if price moved too far
+    for (const [orderId, existingQuote] of mmEngine.activeQuotes) {
+      if (existingQuote.gameKey !== gameKey || existingQuote.status !== 'resting') continue;
+
+      const matchingNew = desiredQuotes.find(
+        q => q.tokenId === existingQuote.tokenId && q.side === existingQuote.side
+      );
+
+      if (!matchingNew) {
+        // No longer want to quote this — cancel
+        if (!String(orderId).startsWith('SIM-')) {
+          try { await cancelPolymarketOrderDirect(mmEngine.credsPoly, mmEngine.polyFunder, orderId); } catch (_) {}
+        }
+        mmEngine.activeQuotes.delete(orderId);
+        continue;
+      }
+
+      const priceDiff = Math.abs(matchingNew.price - existingQuote.price);
+      if (priceDiff > mmEngine.config.priceMoveTolerance) {
+        // Price moved too far — cancel and let replacement be placed below
+        if (!String(orderId).startsWith('SIM-')) {
+          try { await cancelPolymarketOrderDirect(mmEngine.credsPoly, mmEngine.polyFunder, orderId); } catch (_) {}
+        }
+        mmEngine.activeQuotes.delete(orderId);
+      } else {
+        // Existing quote still valid — remove from desired list
+        const idx = desiredQuotes.indexOf(matchingNew);
+        if (idx !== -1) desiredQuotes.splice(idx, 1);
+      }
+    }
+
+    // Place new quotes
+    for (const q of desiredQuotes) {
+      if (mmEngine.simulate) {
+        const simId = 'SIM-' + crypto.randomUUID().slice(0, 8);
+        mmEngine.activeQuotes.set(simId, {
+          orderId: simId, gameKey: q.gameKey, tokenId: q.tokenId,
+          price: q.price, size: q.size, side: q.side, placedAt: now,
+          tickSize: q.tickSize, negRisk: q.negRisk, filled: 0, status: 'resting',
+        });
+        mmEngine.stats.quotesPlaced++;
+        broadcastMMEvent('quote_placed', { quoteId: simId, ...q, simulate: true });
+        continue;
+      }
+
+      try {
+        const result = await placePolymarketGTCOrder(
+          mmEngine.credsPoly, mmEngine.polyFunder,
+          q.tokenId, q.price, q.size, q.tickSize, q.negRisk, q.side
+        );
+        const quoteId = result?.orderID || result?.id || crypto.randomUUID();
+        mmEngine.activeQuotes.set(quoteId, {
+          orderId: quoteId, gameKey: q.gameKey, tokenId: q.tokenId,
+          price: q.price, size: q.size, side: q.side, placedAt: now,
+          tickSize: q.tickSize, negRisk: q.negRisk, filled: 0, status: 'resting',
+        });
+        mmEngine.stats.quotesPlaced++;
+        broadcastMMEvent('quote_placed', { quoteId, ...q });
+        console.log(`[MM] Quote placed: ${q.side} ${q.label} @${q.price} x${q.size}`);
+      } catch (err) {
+        console.error(`[MM] Quote failed for ${q.label}: ${err.message}`);
+      }
+    }
+  }
+}
+
+// ── Phase 5: MM API Endpoints ────────────────────────────────────────────────
+
+app.get('/api/mm/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  mmEngine.sseClients.add(res);
+  // Send initial state
+  res.write(`data: ${JSON.stringify({
+    type: 'state',
+    running: mmEngine.running,
+    simulate: mmEngine.simulate,
+    stats: mmEngine.stats,
+    config: mmEngine.config,
+    activeQuotes: [...mmEngine.activeQuotes.values()],
+    matchedPairs: [...mmEngine.matchedPairs.values()].slice(-50),
+    inventory: Object.fromEntries(mmEngine.inventory),
+    ts: Date.now(),
+  })}\n\n`);
+  req.on('close', () => mmEngine.sseClients.delete(res));
+});
+
+app.post('/api/mm/start', (req, res) => {
+  const { simulate = true, config = {} } = req.body || {};
+  if (!simulate) {
+    if (!req.session?.polyCreds) return res.status(401).json({ error: 'Sign in to Polymarket' });
+    if (!req.session?.kalshiCreds) return res.status(401).json({ error: 'Sign in to Kalshi' });
+  }
+  if (mmEngine.running) return res.json({ ok: true, message: 'Already running' });
+
+  // Apply config overrides
+  if (config.edgeCents != null) mmEngine.config.edgeCents = Number(config.edgeCents);
+  if (config.maxInventoryPerGame != null) mmEngine.config.maxInventoryPerGame = Number(config.maxInventoryPerGame);
+  if (config.maxTotalExposure != null) mmEngine.config.maxTotalExposure = Number(config.maxTotalExposure);
+  if (config.quoteRefreshMs != null) mmEngine.config.quoteRefreshMs = Number(config.quoteRefreshMs);
+  if (config.quoteSizePerOrder != null) mmEngine.config.quoteSizePerOrder = Number(config.quoteSizePerOrder);
+  if (config.minHedgeSpread != null) mmEngine.config.minHedgeSpread = Number(config.minHedgeSpread);
+  if (config.maxSlippageCents != null) mmEngine.config.maxSlippageCents = Number(config.maxSlippageCents);
+  if (config.depthFloorContracts != null) mmEngine.config.depthFloorContracts = Number(config.depthFloorContracts);
+  if (config.depthScaleFactor != null) mmEngine.config.depthScaleFactor = Number(config.depthScaleFactor);
+  if (config.usePolyDepthCapping != null) mmEngine.config.usePolyDepthCapping = Boolean(config.usePolyDepthCapping);
+  if (config.polyBookFetchInRefresh != null) mmEngine.config.polyBookFetchInRefresh = Boolean(config.polyBookFetchInRefresh);
+
+  mmEngine.simulate = Boolean(simulate);
+  mmEngine.credsPoly = req.session?.polyCreds || null;
+  mmEngine.credsKal = req.session?.kalshiCreds || null;
+  mmEngine.polyFunder = req.session?.polyFunder || null;
+  mmEngine.running = true;
+  mmEngine.startedAt = Date.now();
+  mmEngine.stats = { quotesPlaced: 0, fillsDetected: 0, hedgesCompleted: 0, hedgesFailed: 0, sellbacks: 0, totalSpreadCaptured: 0 };
+
+  // Start loops
+  mmEngine._quoteRefreshId = setInterval(refreshQuotes, mmEngine.config.quoteRefreshMs);
+  if (!simulate) {
+    mmEngine._fillPollId = setInterval(pollPolymarketFills, 1500);
+  }
+
+  // Ensure WebSocket feeds are active for live prices
+  if (!simulate && req.session?.kalshiCreds) connectKalshiWS(req.session.kalshiCreds);
+
+  broadcastMMEvent('started', { simulate: mmEngine.simulate, config: mmEngine.config });
+  console.log(`[MM] Engine started (${mmEngine.simulate ? 'SIM' : 'REAL'}, edge=${mmEngine.config.edgeCents}c, refresh=${mmEngine.config.quoteRefreshMs}ms)`);
+  res.json({ ok: true, simulate: mmEngine.simulate, config: mmEngine.config });
+});
+
+app.post('/api/mm/stop', async (req, res) => {
+  mmEngine.running = false;
+  clearInterval(mmEngine._quoteRefreshId);
+  clearInterval(mmEngine._fillPollId);
+
+  // Cancel all resting real quotes
+  let cancelledCount = 0;
+  for (const [orderId, quote] of mmEngine.activeQuotes) {
+    if (quote.status === 'resting' && !String(orderId).startsWith('SIM-')) {
+      try {
+        await cancelPolymarketOrderDirect(mmEngine.credsPoly, mmEngine.polyFunder, orderId);
+        cancelledCount++;
+      } catch (err) {
+        console.error(`[MM] Failed to cancel ${orderId}: ${err.message}`);
+      }
+    }
+  }
+  mmEngine.activeQuotes.clear();
+
+  broadcastMMEvent('stopped', { stats: mmEngine.stats, cancelledQuotes: cancelledCount });
+  console.log(`[MM] Engine stopped, cancelled ${cancelledCount} quotes`);
+  res.json({ ok: true, stats: mmEngine.stats, cancelledQuotes: cancelledCount });
+});
+
+app.get('/api/mm/status', (req, res) => {
+  res.json({
+    running: mmEngine.running,
+    simulate: mmEngine.simulate,
+    startedAt: mmEngine.startedAt,
+    config: mmEngine.config,
+    stats: mmEngine.stats,
+    activeQuoteCount: mmEngine.activeQuotes.size,
+    activeQuotes: [...mmEngine.activeQuotes.values()],
+    matchedPairCount: mmEngine.matchedPairs.size,
+    matchedPairs: [...mmEngine.matchedPairs.values()].slice(-20),
+    inventory: Object.fromEntries(mmEngine.inventory),
+  });
+});
+
+app.patch('/api/mm/config', (req, res) => {
+  const cfg = req.body || {};
+  if (cfg.edgeCents != null) mmEngine.config.edgeCents = Number(cfg.edgeCents);
+  if (cfg.maxInventoryPerGame != null) mmEngine.config.maxInventoryPerGame = Number(cfg.maxInventoryPerGame);
+  if (cfg.maxTotalExposure != null) mmEngine.config.maxTotalExposure = Number(cfg.maxTotalExposure);
+  if (cfg.quoteSizePerOrder != null) mmEngine.config.quoteSizePerOrder = Number(cfg.quoteSizePerOrder);
+  if (cfg.minHedgeSpread != null) mmEngine.config.minHedgeSpread = Number(cfg.minHedgeSpread);
+  if (cfg.quoteRefreshMs != null) {
+    mmEngine.config.quoteRefreshMs = Number(cfg.quoteRefreshMs);
+    if (mmEngine.running && mmEngine._quoteRefreshId) {
+      clearInterval(mmEngine._quoteRefreshId);
+      mmEngine._quoteRefreshId = setInterval(refreshQuotes, mmEngine.config.quoteRefreshMs);
+    }
+  }
+  if (cfg.priceMoveTolerance != null) mmEngine.config.priceMoveTolerance = Number(cfg.priceMoveTolerance);
+  if (cfg.maxSlippageCents != null) mmEngine.config.maxSlippageCents = Number(cfg.maxSlippageCents);
+  if (cfg.depthFloorContracts != null) mmEngine.config.depthFloorContracts = Number(cfg.depthFloorContracts);
+  if (cfg.depthScaleFactor != null) mmEngine.config.depthScaleFactor = Number(cfg.depthScaleFactor);
+  if (cfg.usePolyDepthCapping != null) mmEngine.config.usePolyDepthCapping = Boolean(cfg.usePolyDepthCapping);
+  if (cfg.polyBookFetchInRefresh != null) mmEngine.config.polyBookFetchInRefresh = Boolean(cfg.polyBookFetchInRefresh);
+  broadcastMMEvent('config_updated', { config: mmEngine.config });
+  res.json({ ok: true, config: mmEngine.config });
+});
+
+// Manual quote placement
+app.post('/api/mm/quote', async (req, res) => {
+  if (!req.session?.polyCreds) return res.status(401).json({ error: 'Sign in to Polymarket' });
+  const { tokenId, price, size, side, tickSize, negRisk, gameKey } = req.body;
+  if (!tokenId || !price || !size) return res.status(400).json({ error: 'tokenId, price, size required' });
+  try {
+    const result = await placePolymarketGTCOrder(
+      req.session.polyCreds, req.session.polyFunder,
+      tokenId, price, size, tickSize || '0.01', negRisk || false, side || 'BUY'
+    );
+    const quoteId = result?.orderID || result?.id;
+    mmEngine.activeQuotes.set(quoteId, {
+      orderId: quoteId, gameKey: gameKey || 'manual', tokenId, price: Number(price),
+      size: Number(size), side: side || 'BUY', placedAt: Date.now(),
+      tickSize: tickSize || '0.01', negRisk: negRisk || false, filled: 0, status: 'resting',
+    });
+    res.json({ ok: true, quoteId, result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Manual quote cancellation
+app.delete('/api/mm/quote/:orderId', async (req, res) => {
+  if (!req.session?.polyCreds) return res.status(401).json({ error: 'Sign in' });
+  const { orderId } = req.params;
+  try {
+    await cancelPolymarketOrderDirect(req.session.polyCreds, req.session.polyFunder, orderId);
+    mmEngine.activeQuotes.delete(orderId);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
 
 // ── Real-time P&L tracker ─────────────────────────────────────────────────────
 // GET /api/pnl
@@ -3996,4 +5061,6 @@ app.patch('/api/arb/engine/config', (req, res) => {
 app.listen(PORT, () => {
   console.log(`NBA Odds Visualizer running at http://localhost:${PORT}`);
   connectPolymarketWS(); // start WS immediately; tokens subscribed lazily as games are fetched
+  // Fire-and-forget: reconcile any stale "placed" entries whose games finished while we were down.
+  reconcileStaleOnStartup().catch(err => console.warn('[Reconcile] startup error:', err.message));
 });

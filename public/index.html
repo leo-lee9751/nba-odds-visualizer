@@ -219,6 +219,67 @@
         </details>
 
       </section>
+      <section class="engine-panel" id="mmPanel">
+        <div class="engine-panel-inner">
+          <div class="engine-header">
+            <h3 class="arb-title">📈 Market Making Engine</h3>
+            <p class="arb-hint">Posts resting GTC limit orders on Polymarket, hedges on Kalshi when filled. Earns the spread instead of crossing it.</p>
+          </div>
+          <div class="arb-engine-config-group">
+            <div class="engine-mode-row" style="display:flex;gap:12px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
+              <label style="font-size:12px;display:flex;align-items:center;gap:4px">
+                <input type="radio" name="mmMode" value="sim" id="mmModeSim" checked>
+                <span>Simulate</span>
+              </label>
+              <label style="font-size:12px;display:flex;align-items:center;gap:4px">
+                <input type="radio" name="mmMode" value="real" id="mmModeReal">
+                <span>Real $</span>
+              </label>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:6px;margin-bottom:8px">
+              <label style="font-size:11px">Edge (cents)<input type="number" id="mmEdgeCents" value="2" min="1" max="10" step="1" style="width:100%"></label>
+              <label style="font-size:11px">Max inv/game<input type="number" id="mmMaxInventory" value="20" min="1" max="100" step="1" style="width:100%"></label>
+              <label style="font-size:11px">Quote size<input type="number" id="mmQuoteSize" value="5" min="1" max="50" step="1" style="width:100%"></label>
+              <label style="font-size:11px">Refresh (ms)<input type="number" id="mmRefreshMs" value="3000" min="1000" max="30000" step="500" style="width:100%"></label>
+              <label style="font-size:11px">Min hedge spread<input type="number" id="mmMinSpread" value="0.005" min="0.001" max="0.05" step="0.001" style="width:100%"></label>
+              <label style="font-size:11px">Move tolerance<input type="number" id="mmMoveTol" value="0.02" min="0.005" max="0.1" step="0.005" style="width:100%"></label>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button type="button" class="auth-btn" id="mmStartBtn" onclick="startMM()">▶ Start</button>
+              <button type="button" class="auth-btn auth-btn-outline" id="mmStopBtn" onclick="stopMM()" disabled>■ Stop</button>
+              <span id="mmStatusBadge" style="font-size:12px;font-weight:600;color:var(--text-muted)">⚫ Stopped</span>
+            </div>
+          </div>
+
+          <!-- Stats bar -->
+          <div id="mmStatsBar" style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin-top:12px;padding:8px 12px;background:var(--surface-alt,#1a1a2e);border-radius:6px" hidden>
+            <span>Quotes: <b id="mmStatQuotes">0</b></span>
+            <span>Fills: <b id="mmStatFills">0</b></span>
+            <span>Hedges: <b id="mmStatHedges">0</b></span>
+            <span>Failed: <b id="mmStatFailed" style="color:#ef4444">0</b></span>
+            <span>Sellbacks: <b id="mmStatSellbacks" style="color:#f5a623">0</b></span>
+            <span>Spread P&L: <b id="mmStatSpread" style="color:#22c55e">$0.00</b></span>
+          </div>
+
+          <!-- Active quotes -->
+          <div id="mmQuotesWrap" style="margin-top:12px" hidden>
+            <p style="font-size:12px;font-weight:600;margin-bottom:6px;color:var(--text-muted)">Active Quotes</p>
+            <div id="mmQuotesGrid" style="display:grid;gap:6px;font-size:12px"></div>
+          </div>
+
+          <!-- Inventory -->
+          <div id="mmInventoryWrap" style="margin-top:12px" hidden>
+            <p style="font-size:12px;font-weight:600;margin-bottom:6px;color:var(--text-muted)">Inventory</p>
+            <div id="mmInventoryGrid" style="display:grid;gap:4px;font-size:12px"></div>
+          </div>
+
+          <!-- Feed -->
+          <details open style="margin-top:12px">
+            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-muted)">Event Feed</summary>
+            <div class="engine-feed" id="mmFeed" style="max-height:200px;overflow-y:auto;font-size:11px"></div>
+          </details>
+        </div>
+      </section>
       <section class="arb-panel" id="arbPanel">
         <h3 class="arb-title">Arb opportunities</h3>
         <p class="arb-hint">Find risk-free arbitrage between Polymarket and Kalshi (NBA moneyline). Auto-refreshes every 0.5s. Sign in to both to place.</p>

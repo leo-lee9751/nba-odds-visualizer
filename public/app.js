@@ -480,6 +480,185 @@ async function stopEngine() {
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ══════════════════════════════════════════════════════════════════════════════
+// ── Market-Making Engine UI ──────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+let mmRunning = false;
+let mmSimulate = true;
+let mmSSE = null;
+let mmFeed = [];
+let mmStats = { quotesPlaced: 0, fillsDetected: 0, hedgesCompleted: 0, hedgesFailed: 0, sellbacks: 0, totalSpreadCaptured: 0 };
+let mmActiveQuotes = [];
+let mmMatchedPairs = [];
+let mmInventory = {};
+
+function connectMMStream() {
+  if (mmSSE) mmSSE.close();
+  mmSSE = new EventSource('/api/mm/stream');
+  mmSSE.onmessage = (e) => {
+    try {
+      const data = JSON.parse(e.data);
+      if (data.type === 'state') {
+        mmRunning = data.running;
+        mmSimulate = data.simulate;
+        mmStats = data.stats || mmStats;
+        mmActiveQuotes = data.activeQuotes || [];
+        mmMatchedPairs = data.matchedPairs || [];
+        mmInventory = data.inventory || {};
+      } else if (data.type === 'started') {
+        mmRunning = true;
+        mmSimulate = data.simulate;
+      } else if (data.type === 'stopped') {
+        mmRunning = false;
+        mmStats = data.stats || mmStats;
+        mmActiveQuotes = [];
+      } else if (data.type === 'config_updated') {
+        // config updated
+      } else {
+        // fill, hedged, sellback, quote_placed, quote_cancelled, sellback_failed
+        mmFeed.unshift({ ...data, receivedAt: Date.now() });
+        if (mmFeed.length > 100) mmFeed.length = 100;
+        if (data.type === 'fill') mmStats.fillsDetected = (mmStats.fillsDetected || 0) + 1;
+        if (data.type === 'hedged') {
+          mmStats.hedgesCompleted = (mmStats.hedgesCompleted || 0) + 1;
+          mmStats.totalSpreadCaptured = (mmStats.totalSpreadCaptured || 0) + (data.spreadCaptured || 0) * (data.fillSize || 1);
+        }
+        if (data.type === 'quote_placed') mmStats.quotesPlaced = (mmStats.quotesPlaced || 0) + 1;
+      }
+      renderMMUI();
+    } catch (_) {}
+  };
+  mmSSE.onerror = () => { setTimeout(connectMMStream, 3000); };
+}
+
+async function startMM() {
+  const simulate = document.getElementById('mmModeSim').checked;
+  const config = {
+    edgeCents: Number(document.getElementById('mmEdgeCents').value) || 2,
+    maxInventoryPerGame: Number(document.getElementById('mmMaxInventory').value) || 20,
+    quoteSizePerOrder: Number(document.getElementById('mmQuoteSize').value) || 5,
+    quoteRefreshMs: Number(document.getElementById('mmRefreshMs').value) || 3000,
+    minHedgeSpread: Number(document.getElementById('mmMinSpread').value) || 0.005,
+    priceMoveTolerance: Number(document.getElementById('mmMoveTol').value) || 0.02,
+  };
+  try {
+    const res = await fetch('/api/mm/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ simulate, config }),
+    });
+    const data = await res.json();
+    if (data.error) { alert('MM Start error: ' + data.error); return; }
+    mmRunning = true;
+    mmSimulate = simulate;
+    connectMMStream();
+    renderMMUI();
+  } catch (err) {
+    alert('MM Start failed: ' + err.message);
+  }
+}
+
+async function stopMM() {
+  try {
+    const res = await fetch('/api/mm/stop', { method: 'POST' });
+    const data = await res.json();
+    mmRunning = false;
+    mmActiveQuotes = [];
+    renderMMUI();
+  } catch (err) {
+    alert('MM Stop failed: ' + err.message);
+  }
+}
+
+function renderMMUI() {
+  const startBtn = document.getElementById('mmStartBtn');
+  const stopBtn = document.getElementById('mmStopBtn');
+  const badge = document.getElementById('mmStatusBadge');
+  if (startBtn) startBtn.disabled = mmRunning;
+  if (stopBtn) stopBtn.disabled = !mmRunning;
+  if (badge) {
+    const simTag = mmSimulate ? ' <span style="color:#f5a623;font-size:11px;font-weight:700">[SIM]</span>' : '';
+    badge.innerHTML = mmRunning ? `🟢 Running${simTag}` : '⚫ Stopped';
+    badge.style.color = mmRunning ? '#22c55e' : 'var(--text-muted)';
+  }
+
+  // Stats
+  const statsBar = document.getElementById('mmStatsBar');
+  if (statsBar) {
+    statsBar.hidden = !mmRunning && mmStats.quotesPlaced === 0;
+    const el = (id) => document.getElementById(id);
+    if (el('mmStatQuotes')) el('mmStatQuotes').textContent = mmStats.quotesPlaced || 0;
+    if (el('mmStatFills')) el('mmStatFills').textContent = mmStats.fillsDetected || 0;
+    if (el('mmStatHedges')) el('mmStatHedges').textContent = mmStats.hedgesCompleted || 0;
+    if (el('mmStatFailed')) el('mmStatFailed').textContent = mmStats.hedgesFailed || 0;
+    if (el('mmStatSellbacks')) el('mmStatSellbacks').textContent = mmStats.sellbacks || 0;
+    if (el('mmStatSpread')) el('mmStatSpread').textContent = '$' + (mmStats.totalSpreadCaptured || 0).toFixed(2);
+  }
+
+  // Active quotes
+  const quotesWrap = document.getElementById('mmQuotesWrap');
+  const quotesGrid = document.getElementById('mmQuotesGrid');
+  if (quotesWrap && quotesGrid) {
+    quotesWrap.hidden = mmActiveQuotes.length === 0;
+    quotesGrid.innerHTML = mmActiveQuotes.map(q => {
+      const age = q.placedAt ? Math.round((Date.now() - q.placedAt) / 1000) + 's' : '';
+      const fillPct = q.size > 0 ? Math.round((q.filled || 0) / q.size * 100) : 0;
+      return `<div style="display:flex;gap:8px;align-items:center;padding:4px 8px;background:var(--surface,#111);border-radius:4px">
+        <span style="font-weight:600;color:${q.side === 'BUY' ? '#22c55e' : '#ef4444'}">${q.side}</span>
+        <span style="flex:1">${q.gameKey || ''}</span>
+        <span>${(q.price * 100).toFixed(0)}¢</span>
+        <span>x${q.size}</span>
+        ${q._depth != null ? `<span style="color:var(--text-muted);font-size:10px" title="Opposing book depth">depth:${Math.round(q._depth)}</span>` : ''}
+        <span style="color:${fillPct > 0 ? '#f5a623' : 'var(--text-muted)'}">${fillPct}% filled</span>
+        <span style="color:var(--text-muted)">${age}</span>
+        <span style="color:var(--text-muted);font-size:10px">${q.status}</span>
+      </div>`;
+    }).join('');
+  }
+
+  // Inventory
+  const invWrap = document.getElementById('mmInventoryWrap');
+  const invGrid = document.getElementById('mmInventoryGrid');
+  if (invWrap && invGrid) {
+    const entries = Object.entries(mmInventory).filter(([_, v]) => v.homeNet > 0 || v.awayNet > 0);
+    invWrap.hidden = entries.length === 0;
+    invGrid.innerHTML = entries.map(([gk, inv]) =>
+      `<div style="display:flex;gap:12px;padding:3px 8px;background:var(--surface,#111);border-radius:4px">
+        <span style="font-weight:600;flex:1">${gk}</span>
+        <span>Home: ${inv.homeNet}</span>
+        <span>Away: ${inv.awayNet}</span>
+      </div>`
+    ).join('');
+  }
+
+  // Feed
+  const feedEl = document.getElementById('mmFeed');
+  if (feedEl) {
+    feedEl.innerHTML = mmFeed.slice(0, 40).map(ev => {
+      const time = ev.ts ? new Date(ev.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+      let icon = '📋', color = 'var(--text-muted)';
+      if (ev.type === 'quote_placed') { icon = '📝'; color = '#6366f1'; }
+      if (ev.type === 'fill') { icon = '✅'; color = '#22c55e'; }
+      if (ev.type === 'hedged') { icon = '🔗'; color = '#22c55e'; }
+      if (ev.type === 'sellback') { icon = '↩️'; color = '#f5a623'; }
+      if (ev.type === 'sellback_failed') { icon = '🚨'; color = '#ef4444'; }
+      if (ev.type === 'quote_cancelled') { icon = '❌'; color = '#888'; }
+      let detail = '';
+      if (ev.type === 'quote_placed') detail = `${ev.side} ${ev.gameKey} @${(ev.price*100).toFixed(0)}¢ x${ev.size}${ev.simulate ? ' [SIM]' : ''}`;
+      else if (ev.type === 'fill') detail = `${ev.gameKey} +${ev.fillSize} (${ev.totalFilled}/${ev.totalSize})${ev.fullyFilled ? ' FULL' : ''}`;
+      else if (ev.type === 'hedged') detail = `${ev.gameKey} spread=${(ev.spreadCaptured*100).toFixed(1)}¢ x${ev.fillSize}`;
+      else if (ev.type === 'sellback') detail = `${ev.gameKey} x${ev.size}`;
+      else if (ev.type === 'sellback_failed') detail = `${ev.gameKey} ${ev.error || ''}`;
+      else if (ev.type === 'quote_cancelled') detail = `${ev.gameKey} ${ev.reason || ''}`;
+      else detail = JSON.stringify(ev).slice(0, 80);
+      return `<div style="color:${color};padding:1px 0">${icon} <span style="color:var(--text-muted)">${time}</span> ${detail}</div>`;
+    }).join('');
+  }
+}
+
+// Connect MM stream on page load
+connectMMStream();
+
 // ── Auto-Arb Engine UI ────────────────────────────────────────────────────────
 let autoArbRunning = false;
 let autoArbSimulate = true; // default to simulation
@@ -525,10 +704,14 @@ function renderArbPosCard(pos) {
         <span class="arb-pos-status--closed">Closed early ✓ · ${exitPoly} / ${exitKal}</span>
       </div>`;
   } else {
-    const profit = pos.netProfitUsd != null ? `+$${Number(pos.netProfitUsd).toFixed(2)}` : '';
+    const np = Number(pos.netProfitUsd);
+    const profit = pos.netProfitUsd != null
+      ? (np >= 0 ? `+$${np.toFixed(2)}` : `-$${Math.abs(np).toFixed(2)}`)
+      : '';
+    const profitColor = np < 0 ? 'color:#ef4444' : '';
     footer = `
       <div class="arb-pos-footer">
-        <span class="arb-pos-profit">${profit} expected</span>
+        <span class="arb-pos-profit" style="${profitColor}">${profit} expected</span>
         <span class="arb-pos-status"><span class="arb-pos-pending-dot"></span>Pending payout</span>
       </div>`;
   }
